@@ -21,7 +21,11 @@ export interface ServerConfig {
 export type LoopbackHost = '127.0.0.1' | '::1';
 
 export function validateLoopbackHost(rawHost?: string): LoopbackHost {
-  const host = (rawHost || '127.0.0.1').trim();
+  if (rawHost === undefined || rawHost === '') {
+    return '127.0.0.1';
+  }
+
+  const host = rawHost.trim();
   if (host === '127.0.0.1' || host === '::1') {
     return host;
   }
@@ -29,6 +33,19 @@ export function validateLoopbackHost(rawHost?: string): LoopbackHost {
   throw new Error(
     `Unsafe UI Bridge host "${host}". The server must bind only to 127.0.0.1 or ::1.`
   );
+}
+
+export function formatLoopbackHostForUrl(host: LoopbackHost): string {
+  return host.includes(':') ? `[${host}]` : host;
+}
+
+export function buildLoopbackUrl(
+  protocol: 'http' | 'ws',
+  host: LoopbackHost,
+  port: number,
+  pathname: string = ''
+): string {
+  return `${protocol}://${formatLoopbackHostForUrl(host)}:${port}${pathname}`;
 }
 
 // Compute project root (assuming bridge-server is in <projectRoot>/bridge-server)

@@ -80,6 +80,24 @@ export class UIBridgeWebSocketServer {
     return this.wss;
   }
 
+  public closeServer(targetWss?: WebSocketServer): void {
+    const wssToClose = targetWss ?? this.wss;
+    if (!wssToClose) {
+      return;
+    }
+
+    for (const wsClient of wssToClose.clients) {
+      wsClient.terminate();
+    }
+
+    wssToClose.close(() => {});
+
+    if (this.wss === wssToClose) {
+      this.wss = null;
+      this.clients.clear();
+    }
+  }
+
   private async handleMessage(client: ConnectedClient, message: WebSocketMessage): Promise<void> {
     switch (message.type) {
       case 'CONNECTION_INIT': {

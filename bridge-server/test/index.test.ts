@@ -15,9 +15,15 @@ import { SelectedElement } from '../src/types/index.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { UIBridgeMCPServer } from '../src/mcp-server.js';
-import { wsServer } from '../src/ws-server.js';
+import { UIBridgeWebSocketServer, wsServer } from '../src/ws-server.js';
 import { apiRouter } from '../src/api-routes.js';
-import { config, validateLoopbackHost } from '../src/config.js';
+import {
+  buildLoopbackUrl,
+  config,
+  formatLoopbackHostForUrl,
+  LoopbackHost,
+  validateLoopbackHost,
+} from '../src/config.js';
 import { startBridgeServer } from '../src/index.js';
 
 async function runTests() {
@@ -464,18 +470,79 @@ async function runTests() {
 
   // SR-1. Test loopback-only listener configuration
   console.log('\n16. Testing loopback-only listener configuration...');
+
+  // 16a. Host validation (valid IPv4/IPv6 loopback + rejected wildcards, LAN/public IPs, hostnames, whitespace)
   assert.strictEqual(validateLoopbackHost(), '127.0.0.1');
+  assert.strictEqual(validateLoopbackHost(''), '127.0.0.1');
   assert.strictEqual(validateLoopbackHost('127.0.0.1'), '127.0.0.1');
+  assert.strictEqual(validateLoopbackHost(' 127.0.0.1 '), '127.0.0.1');
   assert.strictEqual(validateLoopbackHost('::1'), '::1');
-  assert.throws(
-    () => validateLoopbackHost('0.0.0.0'),
-    /Unsafe UI Bridge host/
+  assert.strictEqual(validateLoopbackHost(' ::1 '), '::1');
+
+  const invalidHosts = [
+    '0.0.0.0',
+    '::',
+    '192.168.1.10',
+    '10.0.0.5',
+    '172.16.0.1',
+    '8.8.8.8',
+    '127.0.0.2',
+    'localhost',
+    'example.com',
+    'dev.local',
+    '[::1]',
+    ' ',
+    '   ',
+    '\t\n',
+  ];
+  for (const unsafeHost of invalidHosts) {
+    assert.throws(
+      () => validateLoopbackHost(unsafeHost),
+      /Unsafe UI Bridge host/,
+      `Expected host ${JSON.stringify(unsafeHost)} to be rejected`
+    );
+  }
+  assert.strictEqual(config.httpHost, validateLoopbackHost(process.env.HOST));
+
+  // 16b. Loopback URL & standalone MCP host alignment formatting (IPv4 & IPv6)
+  assert.strictEqual(formatLoopbackHostForUrl('127.0.0.1'), '127.0.0.1');
+  assert.strictEqual(formatLoopbackHostForUrl('::1'), '[::1]');
+  assert.strictEqual(
+    buildLoopbackUrl('http', '127.0.0.1', 49152),
+    'http://127.0.0.1:49152'
   );
-  assert.throws(
-    () => validateLoopbackHost('::'),
-    /Unsafe UI Bridge host/
+  assert.strictEqual(
+    buildLoopbackUrl('ws', '127.0.0.1', 49152, '/ws'),
+    'ws://127.0.0.1:49152/ws'
   );
-  assert.strictEqual(config.httpHost, '127.0.0.1');
+  assert.strictEqual(
+    buildLoopbackUrl('http', '::1', 49152),
+    'http://[::1]:49152'
+  );
+  assert.strictEqual(
+    buildLoopbackUrl('ws', '::1', 49152, '/ws'),
+    'ws://[::1]:49152/ws'
+  );
+
+  const ipv4StandaloneMcp = new UIBridgeMCPServer(true, {
+    host: '127.0.0.1',
+    port: 49152,
+  });
+  assert.strictEqual(ipv4StandaloneMcp.getBridgeBaseUrl(), 'http://127.0.0.1:49152');
+  const ipv6StandaloneMcp = new UIBridgeMCPServer(true, {
+    host: '::1',
+    port: 49152,
+  });
+  assert.strictEqual(ipv6StandaloneMcp.getBridgeBaseUrl(), 'http://[::1]:49152');
+
+  const mcpServerSource = fs.readFileSync(
+    path.resolve(__dirname, '../src/mcp-server.ts'),
+    'utf-8'
+  );
+  assert.ok(
+    !mcpServerSource.includes('http://localhost:'),
+    'Standalone MCP server must use configured loopback host instead of hardcoded localhost'
+  );
 
   const bridgeIndexSource = fs.readFileSync(
     path.resolve(__dirname, '../src/index.ts'),
@@ -486,105 +553,338 @@ async function runTests() {
     'Bridge HTTP/WebSocket server must listen with an explicit loopback host'
   );
 
+  // 16c. Strengthened Vite host assertion (rejects quoted/unquoted wildcards and host: true)
   const demoViteSource = fs.readFileSync(
     path.resolve(__dirname, '../../demo-app/vite.config.ts'),
     'utf-8'
   );
+  const wildcardHostPattern = /\bhost\s*:\s*(?:true|['"`]?(?:0\.0\.0\.0|::|\[::\])['"`]?)/i;
   assert.ok(
-    demoViteSource.includes("host: '127.0.0.1'"),
-    'Demo Vite server and preview must explicitly use loopback'
+    !wildcardHostPattern.test(demoViteSource),
+    'Demo Vite configuration must not use a wildcard or boolean true host'
   );
-  assert.ok(
-    !demoViteSource.includes('host: 0.0.0.0') &&
-      !demoViteSource.includes("host: '::'"),
-    'Demo Vite configuration must not use a wildcard host'
-  );
+  for (const forbiddenSample of [
+    "host: '0.0.0.0'",
+    'host: "0.0.0.0"',
+    'host: 0.0.0.0',
+    "host: '::'",
+    'host: "::"',
+    'host: true',
+  ]) {
+    assert.ok(
+      wildcardHostPattern.test(forbiddenSample),
+      `Vite wildcard regex must catch ${forbiddenSample}`
+    );
+  }
 
-  const runtimeServer = startBridgeServer({
-    port: 0,
-    host: '127.0.0.1',
-  });
-  await new Promise<void>((resolve, reject) => {
-    if (runtimeServer.listening) {
-      resolve();
+  const viteHostAssignments = [...demoViteSource.matchAll(/\bhost\s*:\s*([^,\r\n}]+)/g)];
+  assert.ok(
+    viteHostAssignments.length >= 2,
+    'Demo Vite config must explicitly set loopback host for both server and preview'
+  );
+  for (const match of viteHostAssignments) {
+    const rawValue = match[1].trim();
+    const unquoted = rawValue.replace(/^['"`]|['"`]$/g, '');
+    assert.strictEqual(
+      validateLoopbackHost(unquoted),
+      '127.0.0.1',
+      `Demo Vite host assignment "${rawValue}" must resolve to 127.0.0.1`
+    );
+  }
+
+  // Runtime test helpers with deterministic cleanup
+  const closeHttpServer = async (server: http.Server): Promise<void> => {
+    if (!server.listening) {
       return;
     }
-    runtimeServer.once('listening', () => resolve());
-    runtimeServer.once('error', (error) => reject(error));
-  });
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve();
+        }
+      });
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+    });
+  };
 
-  const runtimeAddress = runtimeServer.address();
-  assert.ok(runtimeAddress && typeof runtimeAddress === 'object');
-  assert.strictEqual(
-    runtimeAddress.address,
-    '127.0.0.1',
-    'Bridge HTTP/WebSocket server must be bound to IPv4 loopback'
-  );
-  const runtimePort = runtimeAddress.port;
-
-  const health = await new Promise<{ statusCode?: number; body: string }>(
-    (resolve, reject) => {
+  const fetchHealth = (
+    host: LoopbackHost,
+    port: number
+  ): Promise<{ statusCode?: number; body: string }> =>
+    new Promise((resolve, reject) => {
       http
-        .get(
-          {
-            host: '127.0.0.1',
-            port: runtimePort,
-            path: '/health',
-          },
-          (response) => {
-            let body = '';
-            response.setEncoding('utf-8');
-            response.on('data', (chunk) => {
-              body += chunk;
-            });
-            response.on('end', () => {
-              resolve({ statusCode: response.statusCode, body });
-            });
-          }
-        )
+        .get({ host, port, path: '/health', agent: false }, (response) => {
+          let body = '';
+          response.setEncoding('utf-8');
+          response.on('data', (chunk) => {
+            body += chunk;
+          });
+          response.on('end', () => {
+            resolve({ statusCode: response.statusCode, body });
+          });
+        })
         .on('error', reject);
+    });
+
+  const verifyWebSocketOpenAndClose = (wsUrl: string): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const socket = new WebSocket(wsUrl);
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      socket.once('open', () => {
+        socket.once('close', () => finish());
+        socket.close();
+      });
+      socket.once('error', (err) => finish(err));
+    });
+
+  const verifyStandaloneMcpLoopback = async (
+    host: LoopbackHost,
+    port: number
+  ): Promise<void> => {
+    const previousElement = wsServer.getLatestElement();
+    wsServer.setLatestElement(mockElement);
+
+    const standaloneMcp = new UIBridgeMCPServer(true, { host, port });
+    const standaloneServerInstance = (standaloneMcp as any).server;
+    const [standaloneClientTransport, standaloneServerTransport] =
+      InMemoryTransport.createLinkedPair();
+    const standaloneClient = new Client(
+      { name: 'sr1-standalone-mcp-test', version: '0.1.0' },
+      { capabilities: {} }
+    );
+
+    try {
+      await Promise.all([
+        standaloneServerInstance.connect(standaloneServerTransport),
+        standaloneClient.connect(standaloneClientTransport),
+      ]);
+      const result = await standaloneClient.callTool({
+        name: 'get_selected_element',
+        arguments: {},
+      });
+      const parsed = JSON.parse((result.content[0] as any).text);
+      assert.strictEqual(parsed.status, 'selected');
+      assert.strictEqual(parsed.id, 'hero-cta-button');
+    } finally {
+      await standaloneClient.close();
+      await standaloneServerInstance.close();
+      wsServer.setLatestElement(previousElement as any);
     }
-  );
-  assert.strictEqual(health.statusCode, 200);
-  assert.ok(health.body.includes('"status":"ok"'));
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    const socket = new WebSocket(`ws://127.0.0.1:${runtimePort}/ws`);
-    socket.once('open', () => {
-      socket.close();
-      resolve();
-    });
-    socket.once('error', reject);
-  });
+  const captureStartupLogs = async <T>(fn: () => Promise<T>): Promise<{ result: T; logs: string[] }> => {
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: any[]) => {
+      logs.push(args.map(String).join(' '));
+      originalLog(...args);
+    };
+    try {
+      const result = await fn();
+      return { result, logs };
+    } finally {
+      console.log = originalLog;
+    }
+  };
 
-  const conflictServer = startBridgeServer({
-    port: runtimePort,
-    host: '127.0.0.1',
-  });
-  const conflictErrorCode = await new Promise<string>((resolve, reject) => {
-    conflictServer.once('error', (error: any) => {
-      resolve(error.code || 'UNKNOWN');
+  // 16d. IPv4 runtime listener, HTTP /health, WebSocket, standalone MCP, EADDRINUSE conflict & isolated cleanup
+  const ipv4WsServer = new UIBridgeWebSocketServer();
+  const conflictWsServer = new UIBridgeWebSocketServer();
+  let runtimeServer: http.Server | null = null;
+  let conflictServer: http.Server | null = null;
+
+  try {
+    const { result: startedServer, logs: ipv4Logs } = await captureStartupLogs(async () => {
+      const server = startBridgeServer({
+        port: 0,
+        host: '127.0.0.1',
+        wsServerInstance: ipv4WsServer,
+      });
+      await new Promise<void>((resolve, reject) => {
+        if (server.listening) {
+          resolve();
+          return;
+        }
+        server.once('listening', () => resolve());
+        server.once('error', (error) => reject(error));
+      });
+      return server;
     });
-    conflictServer.once('listening', () => {
-      reject(new Error('Occupied loopback port unexpectedly opened'));
+    runtimeServer = startedServer;
+
+    const runtimeAddress = runtimeServer.address();
+    assert.ok(runtimeAddress && typeof runtimeAddress === 'object');
+    assert.strictEqual(
+      runtimeAddress.address,
+      '127.0.0.1',
+      'Bridge HTTP/WebSocket server must be bound to IPv4 loopback'
+    );
+    const runtimePort = runtimeAddress.port;
+    assert.ok(
+      ipv4Logs.some((line) => line.includes(`http://127.0.0.1:${runtimePort}`)),
+      'IPv4 startup log must preserve unbracketed HTTP URL'
+    );
+    assert.ok(
+      ipv4Logs.some((line) => line.includes(`ws://127.0.0.1:${runtimePort}/ws`)),
+      'IPv4 startup log must preserve unbracketed WebSocket URL'
+    );
+
+    const health = await fetchHealth('127.0.0.1', runtimePort);
+    assert.strictEqual(health.statusCode, 200);
+    assert.ok(health.body.includes('"status":"ok"'));
+
+    await verifyWebSocketOpenAndClose(`ws://127.0.0.1:${runtimePort}/ws`);
+    await verifyStandaloneMcpLoopback('127.0.0.1', runtimePort);
+
+    // Occupied port failure must not leak singleton WebSocket state or leave conflict resources open
+    conflictServer = startBridgeServer({
+      port: runtimePort,
+      host: '127.0.0.1',
+      wsServerInstance: conflictWsServer,
     });
-  });
+    const conflictErrorCode = await new Promise<string>((resolve, reject) => {
+      conflictServer!.once('error', (error: any) => {
+        resolve(error.code || 'UNKNOWN');
+      });
+      conflictServer!.once('listening', () => {
+        reject(new Error('Occupied loopback port unexpectedly opened'));
+      });
+    });
+    assert.strictEqual(
+      conflictErrorCode,
+      'EADDRINUSE',
+      'Listener startup failure must be reported without wildcard fallback'
+    );
+    assert.strictEqual(
+      (conflictWsServer as any).wss,
+      null,
+      'Failed conflict server must clean up its WebSocketServer instance'
+    );
+    assert.strictEqual(
+      (wsServer as any).wss,
+      null,
+      'Global singleton wsServer must remain untouched by isolated runtime tests'
+    );
+  } finally {
+    if (conflictServer) {
+      await closeHttpServer(conflictServer);
+    }
+    conflictWsServer.closeServer();
+    if (runtimeServer) {
+      await closeHttpServer(runtimeServer);
+    }
+    ipv4WsServer.closeServer();
+  }
   assert.strictEqual(
-    conflictErrorCode,
-    'EADDRINUSE',
-    'Listener startup failure must be reported without wildcard fallback'
+    (ipv4WsServer as any).wss,
+    null,
+    'Closed IPv4 runtime server must clean up its WebSocketServer instance'
   );
+  console.log('   ✅ IPv4 loopback host, HTTP health, WebSocket, standalone MCP, and failure cleanup verified.');
 
-  await new Promise<void>((resolve, reject) => {
-    runtimeServer.close((error) => {
-      if (error) {
-        reject(error);
-      } else {
-        resolve();
-      }
+  // 16e. IPv6 (::1) runtime coverage (explicitly reports skipped if IPv6 loopback is unavailable)
+  const ipv6UnavailableCodes = new Set([
+    'EADDRNOTAVAIL',
+    'EAFNOSUPPORT',
+    'EPROTONOSUPPORT',
+    'ENETUNREACH',
+    'EINVAL',
+  ]);
+  const ipv6WsServer = new UIBridgeWebSocketServer();
+  let ipv6Server: http.Server | null = null;
+
+  try {
+    const ipv6Attempt = await captureStartupLogs(async () => {
+      const server = startBridgeServer({
+        port: 0,
+        host: '::1',
+        wsServerInstance: ipv6WsServer,
+      });
+      ipv6Server = server;
+      return await new Promise<
+        { status: 'listening'; server: http.Server } | { status: 'skipped'; code: string; message: string }
+      >((resolve, reject) => {
+        if (server.listening) {
+          resolve({ status: 'listening', server });
+          return;
+        }
+        server.once('listening', () => resolve({ status: 'listening', server }));
+        server.once('error', (error: NodeJS.ErrnoException) => {
+          if (error.code && ipv6UnavailableCodes.has(error.code)) {
+            resolve({
+              status: 'skipped',
+              code: error.code,
+              message: error.message,
+            });
+          } else {
+            reject(error);
+          }
+        });
+      });
     });
-  });
-  console.log('   ✅ Loopback host, HTTP health, WebSocket, and startup failure verified.');
+
+    if (ipv6Attempt.result.status === 'skipped') {
+      console.log(
+        `   ⚠️ SKIPPED IPv6 (::1) runtime test: IPv6 loopback unavailable (${ipv6Attempt.result.code}: ${ipv6Attempt.result.message}).`
+      );
+    } else {
+      const ipv6Address = ipv6Attempt.result.server.address();
+      assert.ok(ipv6Address && typeof ipv6Address === 'object');
+      assert.strictEqual(
+        ipv6Address.address,
+        '::1',
+        'Bridge HTTP/WebSocket server must be bound to IPv6 loopback'
+      );
+      const ipv6Port = ipv6Address.port;
+      assert.ok(
+        ipv6Attempt.logs.some((line) => line.includes(`http://[::1]:${ipv6Port}`)),
+        'IPv6 startup log must bracket HTTP URL as http://[::1]:<port>'
+      );
+      assert.ok(
+        ipv6Attempt.logs.some((line) => line.includes(`ws://[::1]:${ipv6Port}/ws`)),
+        'IPv6 startup log must bracket WebSocket URL as ws://[::1]:<port>/ws'
+      );
+      assert.ok(
+        !ipv6Attempt.logs.some((line) => line.includes(`http://::1:${ipv6Port}`)),
+        'IPv6 startup log must not emit unbracketed http://::1 URL'
+      );
+
+      const ipv6Health = await fetchHealth('::1', ipv6Port);
+      assert.strictEqual(ipv6Health.statusCode, 200);
+      assert.ok(ipv6Health.body.includes('"status":"ok"'));
+
+      await verifyWebSocketOpenAndClose(`ws://[::1]:${ipv6Port}/ws`);
+      await verifyStandaloneMcpLoopback('::1', ipv6Port);
+      console.log('   ✅ IPv6 (::1) loopback host, bracketed startup logs, HTTP health, WebSocket, and standalone MCP verified.');
+    }
+  } finally {
+    if (ipv6Server) {
+      await closeHttpServer(ipv6Server);
+    }
+    ipv6WsServer.closeServer();
+  }
+  assert.strictEqual(
+    (ipv6WsServer as any).wss,
+    null,
+    'Closed IPv6 runtime server must clean up its WebSocketServer instance'
+  );
+  assert.strictEqual(
+    (wsServer as any).wss,
+    null,
+    'Global singleton wsServer must remain clean after IPv6 runtime test'
+  );
 
   // 15. Testing UI Bridge Staged Task & Antigravity MCP Integration
   console.log('\n15. Testing Staged Task & Antigravity MCP Integration...');
@@ -799,12 +1099,12 @@ async function runTests() {
   console.log('     ✅ Copy Prompt format and preservation verified.');
 
   await mcpClient.close();
+  await serverInstance.close();
 
   console.log('\n🎉 ALL UNIT TESTS PASSED SUCCESSFULLY!\n');
-  process.exit(0);
 }
 
 runTests().catch((err) => {
   console.error('❌ Test failed:', err);
-  process.exit(1);
+  process.exitCode = 1;
 });

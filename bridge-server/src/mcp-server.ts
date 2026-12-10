@@ -9,19 +9,33 @@ import {
 import { wsServer } from './ws-server.js';
 import { sourceMapper } from './source-mapper.js';
 import { sourceAnalyzer } from './source-analyzer.js';
-import { config } from './config.js';
+import {
+  buildLoopbackUrl,
+  config,
+  LoopbackHost,
+  validateLoopbackHost,
+} from './config.js';
 import { SelectedElement, StagedTask, StructuredAIPrompt } from './types/index.js';
 import { verificationEngine } from './verification.js';
+
+export interface UIBridgeMCPServerOptions {
+  host?: LoopbackHost;
+  port?: number;
+}
 
 export class UIBridgeMCPServer {
   private server: Server;
   private isStandalone: boolean;
+  private bridgeBaseUrl: string;
 
-  constructor(isStandalone?: boolean) {
+  constructor(isStandalone?: boolean, options: UIBridgeMCPServerOptions = {}) {
     this.isStandalone =
       isStandalone !== undefined
         ? isStandalone
         : (process.argv[1]?.includes('mcp-server') || false);
+    const bridgeHost = validateLoopbackHost(options.host ?? config.httpHost);
+    const bridgePort = options.port ?? config.httpPort;
+    this.bridgeBaseUrl = buildLoopbackUrl('http', bridgeHost, bridgePort);
 
     this.server = new Server(
       {
@@ -38,6 +52,10 @@ export class UIBridgeMCPServer {
 
     this.setupToolHandlers();
     this.setupPromptHandlers();
+  }
+
+  public getBridgeBaseUrl(): string {
+    return this.bridgeBaseUrl;
   }
 
   /**
@@ -57,7 +75,7 @@ export class UIBridgeMCPServer {
 
     // Fall back to local REST endpoint (when running as standalone stdio process)
     try {
-      const res = await fetch(`http://localhost:${config.httpPort}/api/latest-context`);
+      const res = await fetch(`${this.bridgeBaseUrl}/api/latest-context`);
       if (res.ok) {
         const data = (await res.json()) as any;
         return {
@@ -82,7 +100,7 @@ export class UIBridgeMCPServer {
     }
 
     try {
-      const res = await fetch(`http://localhost:${config.httpPort}/api/staged-task`);
+      const res = await fetch(`${this.bridgeBaseUrl}/api/staged-task`);
       if (res.ok) {
         const data = (await res.json()) as any;
         return data.task || null;
@@ -436,7 +454,7 @@ export class UIBridgeMCPServer {
           let report = verificationEngine.getLatestReport();
           if (!report && this.isStandalone) {
             try {
-              const res = await fetch(`http://localhost:${config.httpPort}/api/verify/latest`);
+              const res = await fetch(`${this.bridgeBaseUrl}/api/verify/latest`);
               if (res.ok) {
                 const data = (await res.json()) as any;
                 report = data.report || null;
