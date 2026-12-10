@@ -1,0 +1,810 @@
+import assert from 'assert';
+import path from 'path';
+import fs from 'fs';
+import http from 'http';
+import { fileURLToPath } from 'url';
+import { WebSocket } from 'ws';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+import { ViteReactSourceMapper } from '../src/source-mapper.js';
+import { SourceAnalyzer } from '../src/source-analyzer.js';
+import { AIEngine } from '../src/ai-engine.js';
+import { SnapshotDiffEngine } from '../src/snapshot-diff.js';
+import { SelectedElement } from '../src/types/index.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { UIBridgeMCPServer } from '../src/mcp-server.js';
+import { wsServer } from '../src/ws-server.js';
+import { apiRouter } from '../src/api-routes.js';
+import { config, validateLoopbackHost } from '../src/config.js';
+import { startBridgeServer } from '../src/index.js';
+
+async function runTests() {
+  console.log('🧪 Starting UI Bridge Server Unit Tests...\n');
+
+  // 1. Test ViteReactSourceMapper
+  console.log('1. Testing ViteReactSourceMapper path normalization...');
+  const mapper = new ViteReactSourceMapper();
+  assert.strictEqual(
+    mapper.normalizeViteFilePath('/src/components/CtaButton.tsx?t=12345'),
+    'src/components/CtaButton.tsx'
+  );
+  assert.strictEqual(
+    mapper.normalizeViteFilePath('/@fs/C:/Users/project/src/App.tsx'),
+    'C:/Users/project/src/App.tsx'
+  );
+  assert.strictEqual(
+    mapper.normalizeViteFilePath('C:\\Users\\project\\src\\App.tsx'),
+    'C:/Users/project/src/App.tsx'
+  );
+  console.log('   ✅ Normalization passed.');
+
+  // 2. Test SourceAnalyzer with a temporary test file
+  console.log('2. Testing SourceAnalyzer context extraction...');
+  const analyzer = new SourceAnalyzer();
+  const tempTestFile = path.resolve(__dirname, 'temp-component.tsx');
+  const fileLines = [
+    'import React from "react";',
+    'export const MockButton = () => {',
+    '  return (',
+    '    <button className="bg-blue-500 text-white p-2">',
+    '      Click Me',
+    '    </button>',
+    '  );',
+    '};',
+  ];
+  fs.writeFileSync(tempTestFile, fileLines.join('\n'));
+
+  const mockMapping = {
+    componentName: 'MockButton',
+    originalFileName: 'temp-component.tsx',
+    resolvedAbsolutePath: tempTestFile,
+    lineNumber: 4,
+    columnNumber: 5,
+    fileExists: true,
+  };
+
+  const context = analyzer.extractContext(mockMapping, 3);
+  assert.ok(context, 'Context should not be null');
+  assert.strictEqual(context.targetLine, 4);
+  assert.ok(context.surroundingCode.includes('>>    4 |'), 'Surrounding code should mark target line');
+  assert.ok(context.targetLineContent.includes('<button'), 'Target line content should match');
+  console.log('   ✅ Context extraction passed.');
+
+  // Clean up temp file
+  fs.unlinkSync(tempTestFile);
+
+  // 3. Test AIEngine (Standardized SelectedElement structure)
+  console.log('3. Testing AIEngine with standardized SelectedElement (all 8 sections)...');
+  const ai = new AIEngine();
+  const mockElement: SelectedElement = {
+    id: 'el-1',
+    timestamp: Date.now(),
+    element: {
+      tagName: 'BUTTON',
+      id: 'hero-cta-button',
+      classList: ['btn-cta', 'btn-primary'],
+      attributes: { class: 'btn-cta btn-primary', id: 'hero-cta-button' },
+      text: 'Deploy Cluster Now',
+      cssSelector: 'button#hero-cta-button',
+    },
+    layout: {
+      width: 180,
+      height: 44,
+      x: 100,
+      y: 200,
+      top: 200,
+      left: 100,
+      right: 280,
+      bottom: 244,
+    },
+    viewport: { width: 1440, height: 900, scrollX: 0, scrollY: 0, devicePixelRatio: 2 },
+    styles: {
+      display: 'inline-flex',
+      position: 'static',
+      boxSizing: 'border-box',
+      borderRadius: '10px',
+      border: '1px solid #e2e8f0',
+      backgroundColor: 'rgb(241, 245, 249)',
+      color: 'rgb(255, 255, 255)',
+      font: {
+        family: 'Plus Jakarta Sans',
+        size: '15px',
+        weight: '600',
+        lineHeight: '24px',
+        style: 'normal',
+      },
+      padding: { top: '12px', right: '28px', bottom: '12px', left: '28px', shorthand: '12px 28px 12px 28px' },
+      margin: { top: '0px', right: '0px', bottom: '0px', left: '0px', shorthand: '0px 0px 0px 0px' },
+      zIndex: 'auto',
+      overflow: 'visible',
+      opacity: '1',
+      boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
+      rawComputed: {
+        color: 'rgb(255, 255, 255)',
+        backgroundColor: 'rgb(241, 245, 249)',
+      },
+    },
+    hierarchy: [
+      { tagName: 'main', classes: ['container'] },
+      { tagName: 'section', classes: ['hero'] },
+      { tagName: 'div', classes: ['btn-group'] },
+    ],
+    page: {
+      url: 'http://localhost:5173/',
+      pathname: '/',
+      hash: '',
+      search: '',
+      title: 'ApexMetrics Cloud',
+    },
+    source: {
+      componentName: 'CtaButton',
+      fileName: 'src/components/CtaButton.tsx',
+      lineNumber: 12,
+      columnNumber: 7,
+      componentHierarchy: ['App', 'HeroSection', 'CtaButton'],
+    },
+  };
+
+  const prompt = await ai.generateCodingPrompt(
+    mockElement,
+    context,
+    'The button text is white on light gray, making it completely unreadable.'
+  );
+
+  assert.ok(prompt.target, 'Prompt must contain TARGET');
+  assert.ok(prompt.sourceLocation, 'Prompt must contain SOURCE LOCATION');
+  assert.ok(prompt.currentState, 'Prompt must contain CURRENT STATE');
+  assert.ok(prompt.problem, 'Prompt must contain PROBLEM');
+  assert.ok(prompt.requestedChange, 'Prompt must contain REQUESTED CHANGE');
+  assert.ok(prompt.implementationGuidance, 'Prompt must contain IMPLEMENTATION GUIDANCE');
+  assert.ok(prompt.constraints, 'Prompt must contain CONSTRAINTS');
+  assert.ok(prompt.verificationRequirements, 'Prompt must contain VERIFICATION REQUIREMENTS');
+
+  assert.ok(prompt.fullPromptText.includes('### TARGET'), 'Full text should have markdown header TARGET');
+  assert.ok(prompt.fullPromptText.includes('### PROBLEM'), 'Full text should have markdown header PROBLEM');
+  console.log('   ✅ AI Engine 8-section prompt generation passed.');
+
+  // 4. Test SnapshotDiffEngine
+  console.log('4. Testing SnapshotDiffEngine diff calculation...');
+  const diffEngine = new SnapshotDiffEngine();
+
+  diffEngine.recordSnapshot({
+    id: 'snap-before',
+    label: 'before',
+    timestamp: Date.now() - 1000,
+    selector: 'button.btn-cta',
+    tagName: 'BUTTON',
+    layout: { x: 0, y: 0, width: 180, height: 44, top: 0, left: 0, right: 180, bottom: 44 },
+    styles: {
+      color: 'rgb(255, 255, 255)',
+      backgroundColor: 'rgb(241, 245, 249)',
+    },
+    htmlSnippet: '<button class="btn-cta">Get Started</button>',
+  });
+
+  diffEngine.recordSnapshot({
+    id: 'snap-after',
+    label: 'after',
+    timestamp: Date.now(),
+    selector: 'button.btn-cta',
+    tagName: 'BUTTON',
+    layout: { x: 0, y: 0, width: 190, height: 48, top: 0, left: 0, right: 190, bottom: 48 },
+    styles: {
+      color: 'rgb(15, 23, 42)',
+      backgroundColor: 'rgb(59, 130, 246)',
+    },
+    htmlSnippet: '<button class="btn-cta">Get Started</button>',
+  });
+
+  const diffResult = diffEngine.compareSnapshots('snap-before', 'snap-after');
+  assert.ok(diffResult, 'Diff result must not be null');
+  assert.strictEqual(diffResult.hasChanges, true);
+  assert.strictEqual(diffResult.dimensionDifferences.widthDelta, 10);
+  assert.strictEqual(diffResult.dimensionDifferences.heightDelta, 4);
+  assert.strictEqual(diffResult.styleDifferences.length, 2);
+  console.log('   ✅ Snapshot comparison passed.');
+
+  // 5. Test VerificationEngine resilience & property diff
+  console.log('5. Testing VerificationEngine comparison & null safety...');
+  const { VerificationEngine } = await import('../src/verification.js');
+  const verifier = new VerificationEngine();
+
+  // Test 5a: Normal element comparison
+  const elBefore: any = {
+    id: 'el-before',
+    element: { tagName: 'BUTTON', cssSelector: '#hero-cta-button' },
+    layout: { width: 180, height: 44, top: 0, left: 0, bottom: 44, right: 180 },
+    styles: {
+      color: '#ffffff',
+      backgroundColor: '#f1f5f9',
+      padding: { top: '12px', right: '28px', bottom: '12px', left: '28px', shorthand: '12px 28px' },
+      margin: { top: '0', right: '0', bottom: '0', left: '0', shorthand: '0' },
+      position: 'static',
+      font: { family: 'sans-serif', size: '15px', weight: '600', lineHeight: '1.5', style: 'normal' },
+      borderRadius: '10px',
+      border: '1px solid #e2e8f0',
+      boxShadow: 'none',
+    },
+    source: { componentName: 'CtaButton', fileName: 'src/components/CtaButton.tsx', lineNumber: 12 },
+  };
+
+  const elAfter: any = {
+    id: 'el-after',
+    element: { tagName: 'BUTTON', cssSelector: '#hero-cta-button' },
+    layout: { width: 180, height: 44, top: 0, left: 0, bottom: 44, right: 180 },
+    styles: {
+      color: '#ffffff',
+      backgroundColor: '#6366f1',
+      padding: { top: '12px', right: '28px', bottom: '12px', left: '28px', shorthand: '12px 28px' },
+      margin: { top: '0', right: '0', bottom: '0', left: '0', shorthand: '0' },
+      position: 'static',
+      font: { family: 'sans-serif', size: '15px', weight: '600', lineHeight: '1.5', style: 'normal' },
+      borderRadius: '10px',
+      border: '1px solid rgba(255, 255, 255, 0.15)',
+      boxShadow: '0 4px 14px rgba(99, 102, 241, 0.4)',
+    },
+    source: { componentName: 'CtaButton', fileName: 'src/components/CtaButton.tsx', lineNumber: 12 },
+  };
+
+  const report = verifier.compareElements(elBefore, elAfter);
+  assert.ok(report, 'Verification report must not be null');
+  assert.strictEqual(report.hasDetectedChanges, true, 'Changes must be detected');
+  assert.ok(report.checks.some((c) => c.status === 'passed'), 'Checks should have passed items');
+
+  // Test 5b: Resilient comparison when layout is undefined on before/after
+  const elNoLayoutBefore: any = {
+    id: 'el-nolayout',
+    element: { tagName: 'BUTTON', cssSelector: '#hero-cta-button' },
+  };
+  const elNoLayoutAfter: any = {
+    id: 'el-after-nolayout',
+    element: { tagName: 'BUTTON', cssSelector: '#hero-cta-button' },
+  };
+
+  const safeReport = verifier.compareElements(elNoLayoutBefore, elNoLayoutAfter);
+  assert.ok(safeReport, 'Report should be produced even when layout/styles are undefined');
+  assert.strictEqual(typeof safeReport.hasDetectedChanges, 'boolean');
+  console.log('   ✅ VerificationEngine null safety passed.');
+
+  // 6. Test Inspection Session State Lifecycle & Invalidation (Requirements 14a - 14e)
+  console.log('6. Testing Inspection Session State Lifecycle & Invalidation (Req 14a-14e)...');
+  const {
+    createEmptySession,
+    handlePageReloadOrNavigate,
+    handleElementSelected,
+    handleAnalysisResult,
+    handleVerificationResult,
+    isAnalysisSynchronizedWithElement,
+    isSessionValidForTab,
+  } = await import('../../chrome-extension/src/session-state.js');
+
+  const ctaElement: any = {
+    id: 'el-cta-1',
+    timestamp: Date.now(),
+    element: { tagName: 'BUTTON', cssSelector: 'button#hero-cta-button', text: 'Deploy Cluster Now' },
+    source: { componentName: 'CtaButton', fileName: 'src/components/CtaButton.tsx', lineNumber: 12 },
+    page: { url: 'http://localhost:5173/', title: 'ApexMetrics' },
+    layout: { width: 180, height: 44, top: 0, left: 0, bottom: 44, right: 180 },
+  };
+
+  const pricingElement: any = {
+    id: 'el-pricing-2',
+    timestamp: Date.now(),
+    element: { tagName: 'BUTTON', cssSelector: 'button.pricing-tier-btn', text: 'Select Tier' },
+    source: { componentName: 'PricingCard', fileName: 'src/components/PricingCard.tsx', lineNumber: 85 },
+    page: { url: 'http://localhost:5173/', title: 'ApexMetrics' },
+    layout: { width: 220, height: 40, top: 200, left: 0, bottom: 240, right: 220 },
+  };
+
+  const ctaPrompt: any = {
+    target: 'Component: <CtaButton />\nSource: src/components/CtaButton.tsx:12',
+    sourceLocation: 'src/components/CtaButton.tsx:12',
+    elementId: 'el-cta-1',
+    problem: 'Poor contrast ratio',
+    diagnosis: {
+      problem: 'Poor contrast ratio on CtaButton',
+      likelyCause: 'White text on light gray background',
+      affectedFile: 'src/components/CtaButton.tsx',
+      affectedLocation: 'Line 12',
+      recommendedChange: 'Change background color',
+      constraints: 'Preserve dimensions',
+      verification: 'Re-inspect',
+    },
+    fullPromptText: 'Fix contrast in CtaButton.tsx',
+  };
+
+  const pricingPrompt: any = {
+    target: 'Component: <PricingCard />\nSource: src/components/PricingCard.tsx:85',
+    sourceLocation: 'src/components/PricingCard.tsx:85',
+    elementId: 'el-pricing-2',
+    problem: 'Padding mismatch',
+    diagnosis: {
+      problem: 'Padding mismatch on PricingCard',
+      likelyCause: 'Incorrect spacing',
+      affectedFile: 'src/components/PricingCard.tsx',
+      affectedLocation: 'Line 85',
+      recommendedChange: 'Update padding',
+      constraints: 'Preserve layout',
+      verification: 'Re-inspect',
+    },
+    fullPromptText: 'Fix padding in PricingCard.tsx',
+  };
+
+  const ctaVerificationReport: any = {
+    beforeId: 'el-cta-1',
+    afterId: 'el-cta-1-after',
+    selector: 'button#hero-cta-button',
+    componentName: 'CtaButton',
+    hasDetectedChanges: true,
+    checks: [{ id: 'c1', status: 'passed', message: 'Color contrast improved' }],
+  };
+
+  // Test 14a: Page reload invalidates stale state
+  console.log('   - 14a. Page reload invalidates stale state...');
+  let session = createEmptySession(1, 'http://localhost:5173/', 'sess-1');
+  session = handleElementSelected(session, ctaElement, 1);
+  session = handleAnalysisResult(session, ctaPrompt);
+  session = handleVerificationResult(session, ctaVerificationReport);
+
+  assert.strictEqual(session.selectedElement?.id, 'el-cta-1');
+  assert.strictEqual(session.generatedPrompt?.elementId, 'el-cta-1');
+  assert.strictEqual(session.verificationReport?.beforeId, 'el-cta-1');
+
+  // Page reloads
+  const reloadedSession = handlePageReloadOrNavigate(session, 1, 'http://localhost:5173/', 'sess-2');
+  assert.strictEqual(reloadedSession.selectedElement, null, 'selectedElement must be null on page reload');
+  assert.strictEqual(reloadedSession.generatedPrompt, null, 'analysis prompt must be null on page reload');
+  assert.strictEqual(reloadedSession.verificationReport, null, 'verification report must be null on page reload');
+  assert.strictEqual(reloadedSession.pageSessionId, 'sess-2');
+  console.log('     ✅ Page reload invalidation passed.');
+
+  // Test 14b: Navigation invalidates stale state
+  console.log('   - 14b. Navigation invalidates stale state...');
+  let navSession = handleElementSelected(createEmptySession(1, 'http://localhost:5173/'), ctaElement, 1);
+  navSession = handleAnalysisResult(navSession, ctaPrompt);
+  assert.ok(navSession.selectedElement);
+  assert.ok(navSession.generatedPrompt);
+
+  // User navigates to /pricing
+  const navigatedSession = handlePageReloadOrNavigate(navSession, 1, 'http://localhost:5173/pricing', 'sess-pricing');
+  assert.strictEqual(navigatedSession.selectedElement, null, 'selectedElement must be null on navigation');
+  assert.strictEqual(navigatedSession.generatedPrompt, null, 'analysis prompt must be null on navigation');
+  assert.strictEqual(navigatedSession.url, 'http://localhost:5173/pricing');
+  console.log('     ✅ Navigation invalidation passed.');
+
+  // Test 14c: Selecting a new element clears old analysis
+  console.log('   - 14c. Selecting a new element clears old analysis...');
+  let switchSession = handleElementSelected(createEmptySession(1, 'http://localhost:5173/'), ctaElement, 1);
+  switchSession = handleAnalysisResult(switchSession, ctaPrompt);
+  switchSession = handleVerificationResult(switchSession, ctaVerificationReport);
+  assert.strictEqual(switchSession.selectedElement?.id, 'el-cta-1');
+  assert.ok(switchSession.generatedPrompt, 'Initial CtaButton prompt present');
+  assert.ok(switchSession.verificationReport, 'Initial CtaButton report present');
+
+  // User selects PricingCard
+  switchSession = handleElementSelected(switchSession, pricingElement, 1);
+  assert.strictEqual(switchSession.selectedElement?.id, 'el-pricing-2', 'New element must be selected');
+  assert.strictEqual(switchSession.generatedPrompt, null, 'Old CtaButton analysis prompt MUST be cleared');
+  assert.strictEqual(switchSession.verificationReport, null, 'Old CtaButton verification report MUST be cleared');
+  assert.strictEqual(switchSession.problemDescription, '', 'Problem description must be reset for new element');
+  console.log('     ✅ Selecting new element cleared old analysis and verification.');
+
+  // Test 14d: Old verification result cannot appear for a new element
+  console.log('   - 14d. Old verification result cannot appear for a new element...');
+  // Attempting to apply ctaVerificationReport (beforeId: 'el-cta-1') to switchSession (current: 'el-pricing-2')
+  const rejectedVerificationSession = handleVerificationResult(switchSession, ctaVerificationReport);
+  assert.strictEqual(
+    rejectedVerificationSession.verificationReport,
+    null,
+    'Mismatched verification report must be rejected'
+  );
+
+  // Applying matching verification report
+  const pricingVerificationReport: any = {
+    beforeId: 'el-pricing-2',
+    afterId: 'el-pricing-2-after',
+    selector: 'button.pricing-tier-btn',
+    componentName: 'PricingCard',
+    hasDetectedChanges: true,
+    checks: [],
+  };
+  const acceptedVerificationSession = handleVerificationResult(switchSession, pricingVerificationReport);
+  assert.strictEqual(
+    acceptedVerificationSession.verificationReport?.beforeId,
+    'el-pricing-2',
+    'Matching verification report must be accepted'
+  );
+  console.log('     ✅ Old verification prevented from appearing for new element.');
+
+  // Test 14e: Current element + current analysis remain synchronized
+  console.log('   - 14e. Current element + current analysis remain synchronized...');
+  // Mismatched check: Cta prompt on PricingCard element
+  assert.strictEqual(
+    isAnalysisSynchronizedWithElement(pricingElement, ctaPrompt),
+    false,
+    'PricingCard element + CtaButton prompt must NOT be considered synchronized'
+  );
+  // Matched check: Pricing prompt on PricingCard element
+  assert.strictEqual(
+    isAnalysisSynchronizedWithElement(pricingElement, pricingPrompt),
+    true,
+    'PricingCard element + PricingCard prompt must be considered synchronized'
+  );
+  // Matched check: Cta prompt on CtaButton element
+  assert.strictEqual(
+    isAnalysisSynchronizedWithElement(ctaElement, ctaPrompt),
+    true,
+    'CtaButton element + CtaButton prompt must be considered synchronized'
+  );
+  // Null element check
+  assert.strictEqual(
+    isAnalysisSynchronizedWithElement(null, ctaPrompt),
+    false,
+    'Null element + prompt must NOT be considered synchronized'
+  );
+
+  // Session rejection of unsynchronized analysis
+  const sessionWithPricing = handleElementSelected(createEmptySession(1), pricingElement);
+  const resultAfterStalePrompt = handleAnalysisResult(sessionWithPricing, ctaPrompt);
+  assert.strictEqual(
+    resultAfterStalePrompt.generatedPrompt,
+    null,
+    'Session must reject analysis belonging to a different element'
+  );
+
+  const resultAfterCorrectPrompt = handleAnalysisResult(sessionWithPricing, pricingPrompt);
+  assert.strictEqual(
+    resultAfterCorrectPrompt.generatedPrompt?.elementId,
+    'el-pricing-2',
+    'Session must accept synchronized analysis for current element'
+  );
+  console.log('     ✅ Current element and current analysis synchronization validated.');
+
+  // SR-1. Test loopback-only listener configuration
+  console.log('\n16. Testing loopback-only listener configuration...');
+  assert.strictEqual(validateLoopbackHost(), '127.0.0.1');
+  assert.strictEqual(validateLoopbackHost('127.0.0.1'), '127.0.0.1');
+  assert.strictEqual(validateLoopbackHost('::1'), '::1');
+  assert.throws(
+    () => validateLoopbackHost('0.0.0.0'),
+    /Unsafe UI Bridge host/
+  );
+  assert.throws(
+    () => validateLoopbackHost('::'),
+    /Unsafe UI Bridge host/
+  );
+  assert.strictEqual(config.httpHost, '127.0.0.1');
+
+  const bridgeIndexSource = fs.readFileSync(
+    path.resolve(__dirname, '../src/index.ts'),
+    'utf-8'
+  );
+  assert.ok(
+    bridgeIndexSource.includes('runtimeServer.listen(port, host'),
+    'Bridge HTTP/WebSocket server must listen with an explicit loopback host'
+  );
+
+  const demoViteSource = fs.readFileSync(
+    path.resolve(__dirname, '../../demo-app/vite.config.ts'),
+    'utf-8'
+  );
+  assert.ok(
+    demoViteSource.includes("host: '127.0.0.1'"),
+    'Demo Vite server and preview must explicitly use loopback'
+  );
+  assert.ok(
+    !demoViteSource.includes('host: 0.0.0.0') &&
+      !demoViteSource.includes("host: '::'"),
+    'Demo Vite configuration must not use a wildcard host'
+  );
+
+  const runtimeServer = startBridgeServer({
+    port: 0,
+    host: '127.0.0.1',
+  });
+  await new Promise<void>((resolve, reject) => {
+    if (runtimeServer.listening) {
+      resolve();
+      return;
+    }
+    runtimeServer.once('listening', () => resolve());
+    runtimeServer.once('error', (error) => reject(error));
+  });
+
+  const runtimeAddress = runtimeServer.address();
+  assert.ok(runtimeAddress && typeof runtimeAddress === 'object');
+  assert.strictEqual(
+    runtimeAddress.address,
+    '127.0.0.1',
+    'Bridge HTTP/WebSocket server must be bound to IPv4 loopback'
+  );
+  const runtimePort = runtimeAddress.port;
+
+  const health = await new Promise<{ statusCode?: number; body: string }>(
+    (resolve, reject) => {
+      http
+        .get(
+          {
+            host: '127.0.0.1',
+            port: runtimePort,
+            path: '/health',
+          },
+          (response) => {
+            let body = '';
+            response.setEncoding('utf-8');
+            response.on('data', (chunk) => {
+              body += chunk;
+            });
+            response.on('end', () => {
+              resolve({ statusCode: response.statusCode, body });
+            });
+          }
+        )
+        .on('error', reject);
+    }
+  );
+  assert.strictEqual(health.statusCode, 200);
+  assert.ok(health.body.includes('"status":"ok"'));
+
+  await new Promise<void>((resolve, reject) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${runtimePort}/ws`);
+    socket.once('open', () => {
+      socket.close();
+      resolve();
+    });
+    socket.once('error', reject);
+  });
+
+  const conflictServer = startBridgeServer({
+    port: runtimePort,
+    host: '127.0.0.1',
+  });
+  const conflictErrorCode = await new Promise<string>((resolve, reject) => {
+    conflictServer.once('error', (error: any) => {
+      resolve(error.code || 'UNKNOWN');
+    });
+    conflictServer.once('listening', () => {
+      reject(new Error('Occupied loopback port unexpectedly opened'));
+    });
+  });
+  assert.strictEqual(
+    conflictErrorCode,
+    'EADDRINUSE',
+    'Listener startup failure must be reported without wildcard fallback'
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    runtimeServer.close((error) => {
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    });
+  });
+  console.log('   ✅ Loopback host, HTTP health, WebSocket, and startup failure verified.');
+
+  // 15. Testing UI Bridge Staged Task & Antigravity MCP Integration
+  console.log('\n15. Testing Staged Task & Antigravity MCP Integration...');
+
+  function callRouter(method: 'get' | 'post' | 'delete', routePath: string, body: any = {}, query: any = {}): Promise<{ status: number; data: any }> {
+    return new Promise((resolve) => {
+      const req: any = {
+        method: method.toUpperCase(),
+        url: routePath,
+        originalUrl: routePath,
+        path: routePath,
+        body,
+        query,
+        headers: {},
+      };
+      let statusCode = 200;
+      const res: any = {
+        status: (code: number) => {
+          statusCode = code;
+          return res;
+        },
+        json: (data: any) => {
+          resolve({ status: statusCode, data });
+          return res;
+        },
+        send: (data: any) => {
+          resolve({ status: statusCode, data });
+          return res;
+        },
+      };
+      apiRouter.handle(req, res, () => {
+        resolve({ status: 404, data: { error: 'Not Found' } });
+      });
+    });
+  }
+
+  const testElement: SelectedElement = {
+    ...ctaElement,
+    pageSessionId: 'session_test_42',
+    page: {
+      url: 'http://localhost:5173/dashboard',
+      pathname: '/dashboard',
+      hash: '',
+      search: '',
+      title: 'ApexMetrics Dashboard',
+    },
+    source: {
+      componentName: 'CtaButton',
+      fileName: 'src/components/CtaButton.tsx',
+      lineNumber: 12,
+      columnNumber: 5,
+      componentHierarchy: ['App', 'Dashboard', 'CtaButton'],
+    },
+  };
+
+  const aiEngineInstance = new AIEngine();
+  const generatedTestPrompt = await aiEngineInstance.generateCodingPrompt(
+    testElement,
+    null,
+    'The button text has zero contrast against the light gray background; change background to dark indigo with white text.'
+  );
+
+  const testPrompt: any = {
+    ...generatedTestPrompt,
+    elementId: 'el-cta-1',
+    pageSessionId: 'session_test_42',
+  };
+
+  // Test 15a: Missing prompt rejected
+  console.log('   - 15a. Missing prompt rejected...');
+  wsServer.setLatestElement(testElement);
+  wsServer.setLatestPrompt(null as any);
+  const missingPromptRes = await callRouter('post', '/api/stage-task', {
+    element: testElement,
+    prompt: null,
+  });
+  assert.strictEqual(missingPromptRes.status, 400, 'Missing prompt must return 400');
+  assert.strictEqual(missingPromptRes.data.success, false);
+  assert.ok(missingPromptRes.data.error.includes('Missing generated AI prompt'));
+  console.log('     ✅ Missing prompt correctly rejected.');
+
+  // Test 15b: Stale element rejected (prompt elementId mismatch)
+  console.log('   - 15b. Stale element rejected...');
+  const mismatchedElementPrompt = {
+    ...testPrompt,
+    elementId: 'el-pricing-2',
+  };
+  const staleElementRes = await callRouter('post', '/api/stage-task', {
+    element: testElement,
+    prompt: mismatchedElementPrompt,
+  });
+  assert.strictEqual(staleElementRes.status, 400, 'Stale element must return 400');
+  assert.strictEqual(staleElementRes.data.success, false);
+  assert.ok(staleElementRes.data.error.toLowerCase().includes('stale element'));
+  console.log('     ✅ Stale element correctly rejected.');
+
+  // Test 15c: Stale page session rejected
+  console.log('   - 15c. Stale page session rejected...');
+  const staleSessionRes = await callRouter('post', '/api/stage-task', {
+    element: testElement,
+    prompt: testPrompt,
+    pageSessionId: 'session_different_99',
+  });
+  assert.strictEqual(staleSessionRes.status, 400, 'Stale page session must return 400');
+  assert.strictEqual(staleSessionRes.data.success, false);
+  assert.ok(staleSessionRes.data.error.toLowerCase().includes('stale page session'));
+  console.log('     ✅ Stale page session correctly rejected.');
+
+  // Test 15d: Valid task staging
+  console.log('   - 15d. Valid task staging...');
+  wsServer.setLatestElement(testElement);
+  wsServer.setLatestPrompt(testPrompt);
+  const stageRes = await callRouter('post', '/api/stage-task', {
+    element: testElement,
+    prompt: testPrompt,
+    userProblemDescription: 'Change button background to dark indigo and text to white',
+    pageSessionId: 'session_test_42',
+  });
+  assert.strictEqual(stageRes.status, 200, 'Valid staging must return 200');
+  assert.strictEqual(stageRes.data.success, true);
+  assert.strictEqual(stageRes.data.message, 'Task staged for Antigravity.');
+
+  const stagedTask = stageRes.data.task;
+  assert.ok(stagedTask, 'Staged task must exist');
+
+  // Verify all 13 required properties in Requirement 3
+  assert.ok(stagedTask.taskId, 'Must contain taskId');
+  assert.ok(stagedTask.selectedElement || stagedTask['selected element'], 'Must contain selected element');
+  assert.strictEqual(stagedTask.elementId, 'el-cta-1', 'Must contain elementId');
+  assert.strictEqual(stagedTask.component, 'CtaButton', 'Must contain component');
+  assert.ok(stagedTask.sourceFile || stagedTask['source file'], 'Must contain source file');
+  assert.ok(stagedTask.sourceLine != null && stagedTask.sourceColumn != null, 'Must contain source line/column');
+  assert.strictEqual(stagedTask.pageUrl, 'http://localhost:5173/dashboard', 'Must contain page URL');
+  assert.strictEqual(stagedTask.pageSessionId, 'session_test_42', 'Must contain pageSessionId');
+  assert.ok(stagedTask.problemDescription, 'Must contain problem description');
+  assert.strictEqual(stagedTask.generatedAIPrompt, testPrompt.fullPromptText, 'Must contain generated AI prompt');
+  assert.ok(stagedTask.codeContext != null, 'Must contain code context');
+  assert.ok(stagedTask.constraints, 'Must contain constraints');
+  assert.ok(stagedTask.verificationRequirements, 'Must contain verification requirements');
+  console.log('     ✅ Valid task staging and required properties verified.');
+
+  // Test 15e: Task contains current element/session
+  console.log('   - 15e. Task contains current element and session...');
+  assert.strictEqual(stagedTask.elementId, testElement.id);
+  assert.strictEqual(stagedTask.pageSessionId, testElement.pageSessionId);
+  assert.strictEqual(stagedTask.pageUrl, testElement.page.url);
+  console.log('     ✅ Current element and session confirmed in staged task.');
+
+  // Test 15f: Staged task retrieval through MCP
+  console.log('   - 15f. Staged task retrieval through MCP (prompts and tools)...');
+  const mcpServer = new UIBridgeMCPServer(false);
+  const serverInstance = (mcpServer as any).server;
+
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const mcpClient = new Client(
+    { name: 'antigravity-test-client', version: '0.1.0' },
+    { capabilities: {} }
+  );
+
+  await Promise.all([
+    serverInstance.connect(serverTransport),
+    mcpClient.connect(clientTransport),
+  ]);
+
+  // 1. Prompts discovery: ui_bridge_task
+  const promptsResult = await mcpClient.listPrompts();
+  const promptNames = promptsResult.prompts.map((p) => p.name);
+  assert.ok(promptNames.includes('ui_bridge_task'), 'MCP prompt "ui_bridge_task" must be registered');
+
+  // 2. Prompt retrieval: ui_bridge_task
+  const promptContent = await mcpClient.getPrompt({
+    name: 'ui_bridge_task',
+    arguments: {},
+  });
+  assert.ok(promptContent.messages.length > 0, 'Prompt must return messages');
+  const promptText = (promptContent.messages[0].content as any).text;
+  assert.ok(promptText.includes('CtaButton'), 'Prompt must mention component');
+  assert.ok(promptText.includes('Staged Task Context'), 'Prompt must contain staged task JSON context');
+
+  // 3. Tools discovery: get_staged_task
+  const toolsResult = await mcpClient.listTools();
+  const toolNames = toolsResult.tools.map((t) => t.name);
+  assert.ok(toolNames.includes('get_staged_task'), 'MCP tool "get_staged_task" must be registered');
+
+  // 4. Tool invocation: get_staged_task
+  const toolCallResult = await mcpClient.callTool({
+    name: 'get_staged_task',
+    arguments: {},
+  });
+  const toolData = JSON.parse((toolCallResult.content[0] as any).text);
+  assert.strictEqual(toolData.status, 'staged_task_ready', 'Tool must return staged_task_ready');
+  assert.strictEqual(toolData.task.taskId, stagedTask.taskId);
+  assert.strictEqual(toolData.task.component, 'CtaButton');
+  assert.strictEqual(toolData.task.elementId, 'el-cta-1');
+
+  // 5. Unstaged / cleared behavior
+  wsServer.clearStagedTask();
+  const unstagedToolResult = await mcpClient.callTool({
+    name: 'get_staged_task',
+    arguments: {},
+  });
+  const unstagedData = JSON.parse((unstagedToolResult.content[0] as any).text);
+  assert.strictEqual(unstagedData.status, 'no_staged_task');
+  console.log('     ✅ MCP prompt and tool staged task retrieval validated.');
+
+  // Test 15g: Copy Prompt still works
+  console.log('   - 15g. Copy Prompt still works...');
+  assert.ok(testPrompt.fullPromptText, 'fullPromptText must exist');
+  assert.ok(testPrompt.fullPromptText.includes('### TARGET'), 'Must contain TARGET section');
+  assert.ok(testPrompt.fullPromptText.includes('### VERIFICATION REQUIREMENTS'), 'Must contain VERIFICATION REQUIREMENTS section');
+  assert.ok(testPrompt.fullPromptText.length > 50, 'Prompt body must be non-trivial for clipboard copying');
+  console.log('     ✅ Copy Prompt format and preservation verified.');
+
+  await mcpClient.close();
+
+  console.log('\n🎉 ALL UNIT TESTS PASSED SUCCESSFULLY!\n');
+  process.exit(0);
+}
+
+runTests().catch((err) => {
+  console.error('❌ Test failed:', err);
+  process.exit(1);
+});

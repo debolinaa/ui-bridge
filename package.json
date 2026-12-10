@@ -1,0 +1,34 @@
+{
+  "name": "ui-bridge-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "UI Bridge - Connect browser React elements directly to source code and AI coding agents",
+  "workspaces": [
+    "bridge-server",
+    "chrome-extension",
+    "demo-app"
+  ],
+  "scripts": {
+    "dev:bridge": "npm --workspace=bridge-server run dev",
+    "dev:demo": "npm --workspace=demo-app run dev",
+    "dev:extension": "npm --workspace=chrome-extension run dev",
+    "build:bridge": "npm --workspace=bridge-server run build",
+    "build:demo": "npm --workspace=demo-app run build",
+    "build:extension": "npm --workspace=chrome-extension run build",
+    "build": "npm run build:bridge && npm run build:extension && npm run build:demo",
+    "mcp": "node bridge-server/dist/mcp-server.js",
+    "test:mcp": "npx tsx scratch_test_mcp.ts",
+    "start": "npm --workspace=bridge-server run start",
+    "test": "npm --workspace=bridge-server run test"
+  },
+  "keywords": [
+    "ui-bridge",
+    "react",
+    "vite",
+    "devtools",
+    "mcp",
+    "ai-coding-agent"
+  ],
+  "author": "",
+  "license": "MIT"
+}

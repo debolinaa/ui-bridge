@@ -1,0 +1,87 @@
+/* UI Bridge - Inspector Overlay Styles */
+
+#ui-bridge-overlay-root {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 2147483647;
+  display: none;
+}
+
+#ui-bridge-overlay-root.active {
+  display: block;
+}
+
+.ui-bridge-highlight-box {
+  position: fixed;
+  pointer-events: none;
+  border: 2px solid #6366f1;
+  background: rgba(99, 102, 241, 0.15);
+  border-radius: 4px;
+  box-shadow: 0 0 12px rgba(99, 102, 241, 0.4), inset 0 0 8px rgba(99, 102, 241, 0.2);
+  transition: all 0.05s ease-out;
+  box-sizing: border-box;
+  display: none;
+}
+
+.ui-bridge-selected-box {
+  position: fixed;
+  pointer-events: none;
+  border: 2px solid #10b981;
+  background: rgba(16, 185, 129, 0.12);
+  border-radius: 4px;
+  box-shadow: 0 0 16px rgba(16, 185, 129, 0.5), inset 0 0 8px rgba(16, 185, 129, 0.2);
+  box-sizing: border-box;
+  display: none;
+}
+
+.ui-bridge-tooltip {
+  position: fixed;
+  pointer-events: none;
+  background: #0f172a;
+  border: 1px solid rgba(99, 102, 241, 0.5);
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.7), 0 0 15px rgba(99, 102, 241, 0.3);
+  color: #f8fafc;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  z-index: 2147483648;
+  transform: translateY(-100%);
+  margin-top: -6px;
+}
+
+.ui-bridge-badge-component {
+  background: linear-gradient(135deg, #6366f1, #a855f7);
+  color: #ffffff;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.ui-bridge-badge-tag {
+  color: #38bdf8;
+}
+
+.ui-bridge-badge-dims {
+  color: #94a3b8;
+  font-size: 11px;
+  border-left: 1px solid rgba(255, 255, 255, 0.15);
+  padding-left: 8px;
+}
+
+/* Inspection active cursor on page */
+body.ui-bridge-inspecting,
+body.ui-bridge-inspecting * {
+  cursor: crosshair !important;
+}
