@@ -59,7 +59,7 @@ npm run dev:bridge
 ```
 The server will start on **`http://127.0.0.1:49152`** (WebSocket at `/ws`) and listens only on the loopback interface. `HOST` may be `127.0.0.1` or `::1`; wildcard values are rejected.
 
-### 4. Build the Chrome Extension
+### 4. Build and Configure the Chrome Extension
 ```bash
 npm run build:extension
 ```
@@ -67,7 +67,31 @@ Load the unpacked extension in Chrome:
 1. Open Chrome and navigate to `chrome://extensions`.
 2. Toggle on **Developer mode** in the top-right corner.
 3. Click **Load unpacked** and select the directory:
-   `project new/chrome-extension/dist`
+   `chrome-extension/dist`
+4. Copy the extension's 32-character ID from `chrome://extensions` (or the UI Bridge popup) and add it to `bridge-server/.env`:
+   ```env
+   ALLOWED_EXTENSION_IDS=<your-32-character-extension-id>
+   ```
+5. Restart `npm run dev:bridge`, read the one-time pairing code from the `Pairing File` path printed on startup (`%LOCALAPPDATA%\ui-bridge\pairing-code.txt` on Windows or `~/.config/ui-bridge/pairing-code.txt` on POSIX), and paste it into the **Bridge Authentication** panel in the extension popup.
+
+---
+
+## 🔒 Local Security & Authentication
+
+UI Bridge enforces loopback-only transport and explicit local authentication across HTTP, WebSocket, and standalone MCP:
+
+- **Loopback-Only Binding & Host Validation:** The bridge server binds strictly to `127.0.0.1` or `::1` (wildcards are rejected) and validates the HTTP/WebSocket `Host` header against the bound loopback port to block DNS rebinding.
+- **Explicit Extension Allowlist (`ALLOWED_EXTENSION_IDS`):** Wildcard CORS is disabled. Only `chrome-extension://<id>` origins listed in `ALLOWED_EXTENSION_IDS` in `bridge-server/.env` may pair or connect. If unset, browser extension access fails closed.
+- **One-Time Pairing Flow:** On startup, the bridge generates a single-use 192-bit pairing code (5-minute TTL, max 5 failed attempts) in `pairing-code.txt` without printing secrets to logs. Submitting it via the popup calls `POST /api/auth/pair`, immediately consumes and deletes `pairing-code.txt`, and issues an origin-bound extension session token.
+- **Credential Storage & Isolation:**
+  - **Runtime credential directory:** `%LOCALAPPDATA%\ui-bridge\` on Windows (hardened with SID-based NTFS ACLs via `icacls` and verified via SDDL to allow only the current user SID and `SYSTEM`) or `~/.config/ui-bridge/` (`0700`/`0600`) on POSIX, outside the repository.
+  - **Extension session token (`sessionToken`):** Stored only in bridge server RAM and Chrome `chrome.storage.session` (`TRUSTED_CONTEXTS`), never written to `chrome.storage.local`, `localStorage`, URLs, logs, or content scripts. Authenticated over WebSockets via a first-frame `AUTH` message and silently rotated before its 2-hour TTL (up to a 12-hour max session lifetime).
+  - **Standalone MCP read-only token (`mcpToken`):** Stored in `bridge-auth.json` (`tokenType: "mcp-readonly"`, 4-hour auto-rotating TTL) and accepted **only** on the three read-only MCP endpoints (`GET /api/latest-context`, `GET /api/staged-task`, `GET /api/verify/latest`). It is rejected (`403`) on all write-capable routes and WebSockets.
+  - **Minimal Health Endpoint:** `GET /health` remains accessible locally (with `Host` validation) and returns only `{ "status": "ok", "service": "ui-bridge-server" }`.
+- **Session Recovery:**
+  - **Service worker sleep/wake:** Reconnects automatically from `chrome.storage.session`.
+  - **Expired, revoked, or restarted bridge / browser:** The extension clears `chrome.storage.session`, halts reconnect loops, and displays **Pairing Required** or **Auth Error** in the popup. Restart `bridge-server` to issue a fresh one-time `pairing-code.txt` and pair again. Standalone MCP automatically reloads `bridge-auth.json` on file change or a bounded single `401` retry.
+- **Known Limitations:** Any malicious process already executing under the **same local OS user account** (or Administrator/`SYSTEM`) shares OS file/memory privileges; blast radius is reduced by read-only MCP token scoping, immediate deletion of `pairing-code.txt` after pairing, and RAM-only extension session tokens. Workspace-root path containment in `source-mapper.ts` is tracked separately under later roadmap tasks.
 
 ---
 
@@ -138,7 +162,7 @@ Add the following to your AI coding agent's MCP configuration file (e.g. `claude
     "ui-bridge": {
       "command": "node",
       "args": [
-        "C:\\Users\\Admin\\Desktop\\project new\\bridge-server\\dist\\mcp-server.js"
+        "<path-to-repo>\\bridge-server\\dist\\mcp-server.js"
       ]
     }
   }
@@ -240,11 +264,37 @@ or in failure/negative scenarios:
 
 ---
 
-## 🧪 Automated Verification Test Suite
+## 🧪 Automated Verification & Security Test Suites
 
-Run the full end-to-end MCP and Verification test suite:
+Run the core unit and loopback integration suite:
 
 ```bash
+npm test
+```
+
+Run the SR-2 security test suites:
+
+```bash
+# Stage 1: Auth manager, Windows/POSIX ACLs, pairing, rotation & rate limiting
+npx tsx bridge-server/test/auth.test.ts
+
+# Stage 2: HTTP Host/CORS/Origin, route authorization, pairing & rotation
+npx tsx bridge-server/test/http-security.test.ts
+
+# Stage 3: WebSocket upgrade gate, first-frame AUTH, timeouts, limits & expiry
+npx tsx bridge-server/test/ws-security.test.ts
+
+# Stage 4: Standalone MCP read-only Bearer auth, rotation & IPv4/IPv6 loopback
+npx tsx bridge-server/test/mcp-auth.test.ts
+
+# Stage 5: Chrome extension session storage isolation, hydration & recovery
+npx tsx bridge-server/test/extension-auth.test.ts
+```
+
+Run the end-to-end embedded MCP and Verification test suite (build bridge first):
+
+```bash
+npm run build:bridge
 npm run test:mcp
 ```
 

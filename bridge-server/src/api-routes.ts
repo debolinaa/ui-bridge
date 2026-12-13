@@ -4,9 +4,79 @@ import { sourceMapper } from './source-mapper.js';
 import { sourceAnalyzer } from './source-analyzer.js';
 import { aiEngine } from './ai-engine.js';
 import { snapshotDiffEngine } from './snapshot-diff.js';
+import { BridgeAuthManager } from './auth.js';
+import { AuthenticatedRequestContext } from './http-security.js';
 import { ProblemReportRequest, SelectedElement, StagedTask, StageTaskRequest, StructuredAIPrompt } from './types/index.js';
 
 export const apiRouter = Router();
+
+/**
+ * Creates the SR-2 pairing and session rotation router backed by BridgeAuthManager.
+ */
+export function createAuthRouter(authManager: BridgeAuthManager): Router {
+  const authRouter = Router();
+
+  authRouter.post('/api/auth/pair', (req: Request, res: Response) => {
+    const pairingCode = typeof req.body?.pairingCode === 'string' ? req.body.pairingCode : '';
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+
+    const result = authManager.consumePairingCode(pairingCode, originHeader);
+    if (!result.ok) {
+      console.warn(`[Bridge Auth] Pairing rejected (reason=${result.reason})`);
+      if (result.reason === 'origin_not_allowed') {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      sessionId: result.sessionId,
+      token: result.token,
+      expiresAt: result.expiresAt,
+      absoluteExpiresAt: result.absoluteExpiresAt,
+    });
+  });
+
+  authRouter.post('/api/auth/rotate', (req: Request, res: Response) => {
+    const authContext = res.locals.auth as AuthenticatedRequestContext | undefined;
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+
+    if (!authContext || authContext.scope !== 'extension') {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const result = authManager.rotateExtensionSession(authContext.rawToken, originHeader);
+    if (!result.ok) {
+      console.warn(`[Bridge Auth] Rotation rejected (reason=${result.reason})`);
+      if (result.reason === 'origin_not_allowed' || result.reason === 'origin_mismatch') {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      sessionId: result.sessionId,
+      token: result.token,
+      expiresAt: result.expiresAt,
+      graceExpiresAt: result.graceExpiresAt,
+      absoluteExpiresAt: result.absoluteExpiresAt,
+    });
+  });
+
+  return authRouter;
+}
 
 /**
  * Validates whether an analysis prompt belongs to and matches the currently selected element.
@@ -49,15 +119,12 @@ export function isAnalysisSynchronizedWithElement(
 }
 
 /**
- * Health check endpoint
+ * Minimal unauthenticated loopback health check endpoint (Host-validated in HTTP middleware)
  */
 apiRouter.get('/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
     service: 'ui-bridge-server',
-    version: '0.1.0',
-    connectedClients: wsServer.getConnectedClientCount(),
-    timestamp: Date.now(),
   });
 });
 
@@ -247,7 +314,8 @@ apiRouter.post('/api/verify/compare', (req: Request, res: Response) => {
 
     res.json({ success: true, report });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Verification failed' });
+    console.error('[API] Verification failed:', err?.name || 'Error');
+    res.status(500).json({ error: 'Verification failed' });
   }
 });
 

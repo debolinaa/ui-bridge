@@ -215,6 +215,22 @@ export interface VerificationReport {
   }>;
 }
 
+export type BridgeConnectionState =
+  | 'disconnected'
+  | 'pairing_required'
+  | 'connecting'
+  | 'connected'
+  | 'auth_error';
+
+export interface BridgeAuthStatus {
+  state: BridgeConnectionState;
+  connected: boolean;
+  paired: boolean;
+  authError: string | null;
+  extensionId: string | null;
+  expiresAt: number | null;
+}
+
 export interface WebSocketMessage<T = unknown> {
   type: string;
   clientId?: string;

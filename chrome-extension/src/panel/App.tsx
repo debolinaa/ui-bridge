@@ -1,9 +1,45 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { SelectedElement, StructuredAIPrompt, VerificationReport, InspectionSession } from '../types';
+import {
+  BridgeAuthStatus,
+  SelectedElement,
+  StructuredAIPrompt,
+  VerificationReport,
+  InspectionSession,
+} from '../types';
 import { isAnalysisSynchronizedWithElement } from '../session-state';
 
+const DEFAULT_AUTH_STATUS: BridgeAuthStatus = {
+  state: 'pairing_required',
+  connected: false,
+  paired: false,
+  authError: null,
+  extensionId: typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : null,
+  expiresAt: null,
+};
+
+function getConnectionStatusDisplay(status: BridgeAuthStatus): {
+  label: string;
+  dotClass: string;
+} {
+  switch (status.state) {
+    case 'connected':
+      return { label: 'Connected', dotClass: 'dot-connected' };
+    case 'connecting':
+      return { label: 'Connecting...', dotClass: 'dot-warning' };
+    case 'pairing_required':
+      return { label: 'Pairing Required', dotClass: 'dot-warning' };
+    case 'auth_error':
+      return { label: 'Auth Error', dotClass: 'dot-disconnected' };
+    case 'disconnected':
+    default:
+      return { label: 'Disconnected', dotClass: 'dot-disconnected' };
+  }
+}
+
 export const App: React.FC = () => {
-  const [isConnected, setIsConnected] = useState<boolean>(false);
+  const [authStatus, setAuthStatus] = useState<BridgeAuthStatus>(DEFAULT_AUTH_STATUS);
+  const [pairingCodeInput, setPairingCodeInput] = useState<string>('');
+  const [isPairing, setIsPairing] = useState<boolean>(false);
   const [isInspectActive, setIsInspectActive] = useState<boolean>(false);
   const [selectedElement, setSelectedElement] = useState<SelectedElement | null>(null);
   const [problemDescription, setProblemDescription] = useState<string>('');
@@ -22,10 +58,16 @@ export const App: React.FC = () => {
   const verifyTimeoutRef = useRef<any>(null);
 
   useEffect(() => {
-    // 1. Query initial connection status
+    // 1. Query initial connection & authentication status
     chrome.runtime.sendMessage({ action: 'GET_STATUS' }, (response) => {
-      if (response && typeof response.connected === 'boolean') {
-        setIsConnected(response.connected);
+      if (response?.authStatus) {
+        setAuthStatus(response.authStatus);
+      } else if (response && typeof response.connected === 'boolean') {
+        setAuthStatus((prev) => ({
+          ...prev,
+          connected: response.connected,
+          state: response.connected ? 'connected' : prev.state,
+        }));
       }
     });
 
@@ -76,8 +118,10 @@ export const App: React.FC = () => {
             chrome.storage.local.get(
               ['uiBridgeConnected', 'activeSession', 'latestElement', 'latestPrompt', 'latestVerificationReport'],
               (data) => {
-                if (typeof data.uiBridgeConnected === 'boolean') {
-                  setIsConnected(data.uiBridgeConnected);
+                if (typeof data.uiBridgeConnected === 'boolean' && data.uiBridgeConnected) {
+                  setAuthStatus((prev) =>
+                    prev.state === 'connected' ? prev : { ...prev, connected: true, state: 'connected' }
+                  );
                 }
 
                 const element: SelectedElement | null = data.activeSession?.selectedElement || data.latestElement || null;
@@ -113,7 +157,26 @@ export const App: React.FC = () => {
     // 3. Handle runtime messages
     const messageListener = (message: any) => {
       if (message.action === 'BRIDGE_CONNECTION_STATUS') {
-        setIsConnected(message.connected);
+        const nextStatus: BridgeAuthStatus | undefined = message.authStatus;
+        if (nextStatus) {
+          setAuthStatus(nextStatus);
+          if (nextStatus.state === 'auth_error' || nextStatus.state === 'pairing_required') {
+            setIsInspectActive(false);
+            setIsAnalyzing(false);
+            setIsStaging(false);
+            setIsVerifying(false);
+            if (verifyTimeoutRef.current) {
+              clearTimeout(verifyTimeoutRef.current);
+              verifyTimeoutRef.current = null;
+            }
+          }
+        } else if (typeof message.connected === 'boolean') {
+          setAuthStatus((prev) => ({
+            ...prev,
+            connected: message.connected,
+            state: message.connected ? 'connected' : 'disconnected',
+          }));
+        }
       }
 
       // Requirement 1 & 5: When page is refreshed/navigated, invalidate session
@@ -390,16 +453,95 @@ export const App: React.FC = () => {
     (!(generatedPrompt as any).pageSessionId || !(selectedElement as any).pageSessionId || (generatedPrompt as any).pageSessionId === (selectedElement as any).pageSessionId)
   );
 
+  const handlePairBridge = (e: React.FormEvent) => {
+    e.preventDefault();
+    const submittedCode = pairingCodeInput.trim();
+    if (!submittedCode || isPairing) return;
+
+    // Clear secret from React component state immediately
+    setPairingCodeInput('');
+    setIsPairing(true);
+
+    chrome.runtime.sendMessage(
+      { action: 'PAIR_BRIDGE', pairingCode: submittedCode },
+      (res) => {
+        setIsPairing(false);
+        if (res?.authStatus) {
+          setAuthStatus(res.authStatus);
+        } else if (res && !res.success) {
+          setAuthStatus((prev) => ({
+            ...prev,
+            state: 'auth_error',
+            connected: false,
+            paired: false,
+            authError: res.error || 'Pairing failed.',
+          }));
+        }
+      }
+    );
+  };
+
+  const statusDisplay = getConnectionStatusDisplay(authStatus);
+  const needsPairing =
+    authStatus.state === 'pairing_required' ||
+    authStatus.state === 'auth_error' ||
+    !authStatus.paired;
+
   return (
     <div className="dev-container">
       {/* 1. Header & Connection */}
       <header className="dev-header">
         <div className="dev-title">UI BRIDGE</div>
         <div className="dev-connection">
-          <span className={`dev-status-dot ${isConnected ? 'dot-connected' : 'dot-disconnected'}`} />
-          <span>{isConnected ? 'Connected' : 'Disconnected'}</span>
+          <span className={`dev-status-dot ${statusDisplay.dotClass}`} />
+          <span>{statusDisplay.label}</span>
         </div>
       </header>
+
+      {/* 1b. Authentication & Pairing Recovery Panel */}
+      {needsPairing && (
+        <div className="dev-auth-card">
+          <div className="dev-section-label">Bridge Authentication</div>
+          {authStatus.authError && (
+            <div className="dev-error" style={{ marginBottom: '6px' }}>
+              <span>{authStatus.authError}</span>
+            </div>
+          )}
+          <div className="dev-auth-hint">
+            Paste the one-time pairing code from <code>pairing-code.txt</code> to connect securely.
+          </div>
+          {authStatus.extensionId && (
+            <div className="dev-auth-ext-id" title={authStatus.extensionId}>
+              Extension ID: <code>{authStatus.extensionId}</code>
+            </div>
+          )}
+          <form onSubmit={handlePairBridge} className="dev-auth-form">
+            <input
+              type="password"
+              autoComplete="off"
+              className="dev-auth-input"
+              value={pairingCodeInput}
+              onChange={(e) => setPairingCodeInput(e.target.value)}
+              placeholder="One-time pairing code..."
+              disabled={isPairing}
+            />
+            <button
+              type="submit"
+              disabled={isPairing || !pairingCodeInput.trim()}
+              className="dev-btn dev-btn-primary"
+              style={{ flex: 'none' }}
+            >
+              {isPairing ? 'Pairing...' : 'Pair Bridge'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {!needsPairing && authStatus.state === 'disconnected' && (
+        <div className="dev-error">
+          <span>Disconnected from local UI Bridge server. Reconnecting automatically...</span>
+        </div>
+      )}
 
       {/* 2. Actions */}
       <div>

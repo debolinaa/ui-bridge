@@ -9,6 +9,9 @@ dist/
 .env
 .env.*
 !.env.example
+bridge-auth.json
+pairing-code.txt
+.sddl-*.tmp
 *.pem
 *.key
 

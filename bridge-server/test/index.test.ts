@@ -2,6 +2,7 @@ import assert from 'assert';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import { WebSocket } from 'ws';
 
@@ -17,6 +18,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { UIBridgeMCPServer } from '../src/mcp-server.js';
 import { UIBridgeWebSocketServer, wsServer } from '../src/ws-server.js';
 import { apiRouter } from '../src/api-routes.js';
+import { BridgeAuthManager } from '../src/auth.js';
 import {
   buildLoopbackUrl,
   config,
@@ -629,9 +631,13 @@ async function runTests() {
         .on('error', reject);
     });
 
-  const verifyWebSocketOpenAndClose = (wsUrl: string): Promise<void> =>
+  const verifyWebSocketOpenAndClose = (
+    wsUrl: string,
+    origin: string,
+    sessionToken: string
+  ): Promise<void> =>
     new Promise((resolve, reject) => {
-      const socket = new WebSocket(wsUrl);
+      const socket = new WebSocket(wsUrl, { headers: { Origin: origin } });
       let settled = false;
       const finish = (err?: Error) => {
         if (settled) return;
@@ -643,20 +649,45 @@ async function runTests() {
         }
       };
       socket.once('open', () => {
-        socket.once('close', () => finish());
-        socket.close();
+        socket.send(
+          JSON.stringify({
+            type: 'AUTH',
+            payload: { token: sessionToken },
+            timestamp: Date.now(),
+          })
+        );
+      });
+      socket.on('message', (data) => {
+        try {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'CONNECTION_ACK') {
+            socket.once('close', () => finish());
+            socket.close();
+          } else if (msg.type === 'AUTH_ERROR') {
+            finish(new Error(`WebSocket authentication rejected: ${msg.payload?.error || 'unknown'}`));
+          }
+        } catch (err: any) {
+          finish(err);
+        }
       });
       socket.once('error', (err) => finish(err));
     });
 
   const verifyStandaloneMcpLoopback = async (
     host: LoopbackHost,
-    port: number
+    port: number,
+    authDir: string,
+    projectRoot: string
   ): Promise<void> => {
     const previousElement = wsServer.getLatestElement();
     wsServer.setLatestElement(mockElement);
 
-    const standaloneMcp = new UIBridgeMCPServer(true, { host, port });
+    const standaloneMcp = new UIBridgeMCPServer(true, {
+      host,
+      port,
+      authDir,
+      projectRoot,
+    });
     const standaloneServerInstance = (standaloneMcp as any).server;
     const [standaloneClientTransport, standaloneServerTransport] =
       InMemoryTransport.createLinkedPair();
@@ -699,192 +730,256 @@ async function runTests() {
     }
   };
 
-  // 16d. IPv4 runtime listener, HTTP /health, WebSocket, standalone MCP, EADDRINUSE conflict & isolated cleanup
-  const ipv4WsServer = new UIBridgeWebSocketServer();
-  const conflictWsServer = new UIBridgeWebSocketServer();
-  let runtimeServer: http.Server | null = null;
-  let conflictServer: http.Server | null = null;
+  // Isolated temporary auth directories so unit tests NEVER touch %LOCALAPPDATA%\ui-bridge
+  const testExtId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const testExtOrigin = `chrome-extension://${testExtId}`;
+  const sr1TempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-bridge-index-auth-'));
+  const sr1FakeRepoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-bridge-index-repo-'));
 
   try {
-    const { result: startedServer, logs: ipv4Logs } = await captureStartupLogs(async () => {
-      const server = startBridgeServer({
-        port: 0,
-        host: '127.0.0.1',
-        wsServerInstance: ipv4WsServer,
-      });
-      await new Promise<void>((resolve, reject) => {
-        if (server.listening) {
-          resolve();
-          return;
-        }
-        server.once('listening', () => resolve());
-        server.once('error', (error) => reject(error));
-      });
-      return server;
-    });
-    runtimeServer = startedServer;
-
-    const runtimeAddress = runtimeServer.address();
-    assert.ok(runtimeAddress && typeof runtimeAddress === 'object');
-    assert.strictEqual(
-      runtimeAddress.address,
-      '127.0.0.1',
-      'Bridge HTTP/WebSocket server must be bound to IPv4 loopback'
-    );
-    const runtimePort = runtimeAddress.port;
-    assert.ok(
-      ipv4Logs.some((line) => line.includes(`http://127.0.0.1:${runtimePort}`)),
-      'IPv4 startup log must preserve unbracketed HTTP URL'
-    );
-    assert.ok(
-      ipv4Logs.some((line) => line.includes(`ws://127.0.0.1:${runtimePort}/ws`)),
-      'IPv4 startup log must preserve unbracketed WebSocket URL'
-    );
-
-    const health = await fetchHealth('127.0.0.1', runtimePort);
-    assert.strictEqual(health.statusCode, 200);
-    assert.ok(health.body.includes('"status":"ok"'));
-
-    await verifyWebSocketOpenAndClose(`ws://127.0.0.1:${runtimePort}/ws`);
-    await verifyStandaloneMcpLoopback('127.0.0.1', runtimePort);
-
-    // Occupied port failure must not leak singleton WebSocket state or leave conflict resources open
-    conflictServer = startBridgeServer({
-      port: runtimePort,
+    // 16d. IPv4 runtime listener, HTTP /health, authenticated WebSocket, standalone MCP, EADDRINUSE conflict & isolated cleanup
+    const ipv4AuthDir = path.join(sr1TempRoot, 'ipv4-auth');
+    const conflictAuthDir = path.join(sr1TempRoot, 'conflict-auth');
+    const ipv4AuthManager = new BridgeAuthManager({
+      authDir: ipv4AuthDir,
+      projectRoot: sr1FakeRepoRoot,
+      allowedExtensionIds: [testExtId],
       host: '127.0.0.1',
-      wsServerInstance: conflictWsServer,
+      port: 0,
+      enableTimers: false,
     });
-    const conflictErrorCode = await new Promise<string>((resolve, reject) => {
-      conflictServer!.once('error', (error: any) => {
-        resolve(error.code || 'UNKNOWN');
-      });
-      conflictServer!.once('listening', () => {
-        reject(new Error('Occupied loopback port unexpectedly opened'));
-      });
+    const conflictAuthManager = new BridgeAuthManager({
+      authDir: conflictAuthDir,
+      projectRoot: sr1FakeRepoRoot,
+      allowedExtensionIds: [testExtId],
+      host: '127.0.0.1',
+      port: 0,
+      enableTimers: false,
     });
+    const ipv4WsServer = new UIBridgeWebSocketServer();
+    const conflictWsServer = new UIBridgeWebSocketServer();
+    let runtimeServer: http.Server | null = null;
+    let conflictServer: http.Server | null = null;
+
+    try {
+      ipv4AuthManager.initialize(0);
+      const ipv4PairingCode = fs.readFileSync(ipv4AuthManager.getPairingFilePath(), 'utf-8').trim();
+      const ipv4Paired = ipv4AuthManager.consumePairingCode(ipv4PairingCode, testExtOrigin);
+      assert.strictEqual(ipv4Paired.ok, true, 'IPv4 test pairing must succeed');
+      if (!ipv4Paired.ok) throw new Error('IPv4 test pairing failed');
+
+      const { result: startedServer, logs: ipv4Logs } = await captureStartupLogs(async () => {
+        const server = startBridgeServer({
+          port: 0,
+          host: '127.0.0.1',
+          wsServerInstance: ipv4WsServer,
+          authManager: ipv4AuthManager,
+        });
+        await new Promise<void>((resolve, reject) => {
+          if (server.listening) {
+            resolve();
+            return;
+          }
+          server.once('listening', () => resolve());
+          server.once('error', (error) => reject(error));
+        });
+        return server;
+      });
+      runtimeServer = startedServer;
+
+      const runtimeAddress = runtimeServer.address();
+      assert.ok(runtimeAddress && typeof runtimeAddress === 'object');
+      assert.strictEqual(
+        runtimeAddress.address,
+        '127.0.0.1',
+        'Bridge HTTP/WebSocket server must be bound to IPv4 loopback'
+      );
+      const runtimePort = runtimeAddress.port;
+      assert.ok(
+        ipv4Logs.some((line) => line.includes(`http://127.0.0.1:${runtimePort}`)),
+        'IPv4 startup log must preserve unbracketed HTTP URL'
+      );
+      assert.ok(
+        ipv4Logs.some((line) => line.includes(`ws://127.0.0.1:${runtimePort}/ws`)),
+        'IPv4 startup log must preserve unbracketed WebSocket URL'
+      );
+
+      const health = await fetchHealth('127.0.0.1', runtimePort);
+      assert.strictEqual(health.statusCode, 200);
+      assert.ok(health.body.includes('"status":"ok"'));
+
+      await verifyWebSocketOpenAndClose(
+        `ws://127.0.0.1:${runtimePort}/ws`,
+        testExtOrigin,
+        ipv4Paired.token
+      );
+      await verifyStandaloneMcpLoopback('127.0.0.1', runtimePort, ipv4AuthDir, sr1FakeRepoRoot);
+
+      // Occupied port failure must not leak singleton WebSocket state or leave conflict resources open
+      conflictServer = startBridgeServer({
+        port: runtimePort,
+        host: '127.0.0.1',
+        wsServerInstance: conflictWsServer,
+        authManager: conflictAuthManager,
+      });
+      const conflictErrorCode = await new Promise<string>((resolve, reject) => {
+        conflictServer!.once('error', (error: any) => {
+          resolve(error.code || 'UNKNOWN');
+        });
+        conflictServer!.once('listening', () => {
+          reject(new Error('Occupied loopback port unexpectedly opened'));
+        });
+      });
+      assert.strictEqual(
+        conflictErrorCode,
+        'EADDRINUSE',
+        'Listener startup failure must be reported without wildcard fallback'
+      );
+      assert.strictEqual(
+        (conflictWsServer as any).wss,
+        null,
+        'Failed conflict server must clean up its WebSocketServer instance'
+      );
+      assert.strictEqual(
+        (wsServer as any).wss,
+        null,
+        'Global singleton wsServer must remain untouched by isolated runtime tests'
+      );
+    } finally {
+      if (conflictServer) {
+        await closeHttpServer(conflictServer);
+      }
+      conflictWsServer.closeServer();
+      conflictAuthManager.dispose();
+      if (runtimeServer) {
+        await closeHttpServer(runtimeServer);
+      }
+      ipv4WsServer.closeServer();
+      ipv4AuthManager.dispose();
+    }
     assert.strictEqual(
-      conflictErrorCode,
-      'EADDRINUSE',
-      'Listener startup failure must be reported without wildcard fallback'
-    );
-    assert.strictEqual(
-      (conflictWsServer as any).wss,
+      (ipv4WsServer as any).wss,
       null,
-      'Failed conflict server must clean up its WebSocketServer instance'
+      'Closed IPv4 runtime server must clean up its WebSocketServer instance'
+    );
+    console.log('   ✅ IPv4 loopback host, HTTP health, authenticated WebSocket, standalone MCP, and failure cleanup verified.');
+
+    // 16e. IPv6 (::1) runtime coverage (explicitly reports skipped if IPv6 loopback is unavailable)
+    const ipv6UnavailableCodes = new Set([
+      'EADDRNOTAVAIL',
+      'EAFNOSUPPORT',
+      'EPROTONOSUPPORT',
+      'ENETUNREACH',
+      'EINVAL',
+    ]);
+    const ipv6AuthDir = path.join(sr1TempRoot, 'ipv6-auth');
+    const ipv6AuthManager = new BridgeAuthManager({
+      authDir: ipv6AuthDir,
+      projectRoot: sr1FakeRepoRoot,
+      allowedExtensionIds: [testExtId],
+      host: '::1',
+      port: 0,
+      enableTimers: false,
+    });
+    const ipv6WsServer = new UIBridgeWebSocketServer();
+    let ipv6Server: http.Server | null = null;
+
+    try {
+      ipv6AuthManager.initialize(0);
+      const ipv6PairingCode = fs.readFileSync(ipv6AuthManager.getPairingFilePath(), 'utf-8').trim();
+      const ipv6Paired = ipv6AuthManager.consumePairingCode(ipv6PairingCode, testExtOrigin);
+      assert.strictEqual(ipv6Paired.ok, true, 'IPv6 test pairing must succeed');
+      if (!ipv6Paired.ok) throw new Error('IPv6 test pairing failed');
+
+      const ipv6Attempt = await captureStartupLogs(async () => {
+        const server = startBridgeServer({
+          port: 0,
+          host: '::1',
+          wsServerInstance: ipv6WsServer,
+          authManager: ipv6AuthManager,
+        });
+        ipv6Server = server;
+        return await new Promise<
+          { status: 'listening'; server: http.Server } | { status: 'skipped'; code: string; message: string }
+        >((resolve, reject) => {
+          if (server.listening) {
+            resolve({ status: 'listening', server });
+            return;
+          }
+          server.once('listening', () => resolve({ status: 'listening', server }));
+          server.once('error', (error: NodeJS.ErrnoException) => {
+            if (error.code && ipv6UnavailableCodes.has(error.code)) {
+              resolve({
+                status: 'skipped',
+                code: error.code,
+                message: error.message,
+              });
+            } else {
+              reject(error);
+            }
+          });
+        });
+      });
+
+      if (ipv6Attempt.result.status === 'skipped') {
+        console.log(
+          `   ⚠️ SKIPPED IPv6 (::1) runtime test: IPv6 loopback unavailable (${ipv6Attempt.result.code}: ${ipv6Attempt.result.message}).`
+        );
+      } else {
+        const ipv6Address = ipv6Attempt.result.server.address();
+        assert.ok(ipv6Address && typeof ipv6Address === 'object');
+        assert.strictEqual(
+          ipv6Address.address,
+          '::1',
+          'Bridge HTTP/WebSocket server must be bound to IPv6 loopback'
+        );
+        const ipv6Port = ipv6Address.port;
+        assert.ok(
+          ipv6Attempt.logs.some((line) => line.includes(`http://[::1]:${ipv6Port}`)),
+          'IPv6 startup log must bracket HTTP URL as http://[::1]:<port>'
+        );
+        assert.ok(
+          ipv6Attempt.logs.some((line) => line.includes(`ws://[::1]:${ipv6Port}/ws`)),
+          'IPv6 startup log must bracket WebSocket URL as ws://[::1]:<port>/ws'
+        );
+        assert.ok(
+          !ipv6Attempt.logs.some((line) => line.includes(`http://::1:${ipv6Port}`)),
+          'IPv6 startup log must not emit unbracketed http://::1 URL'
+        );
+
+        const ipv6Health = await fetchHealth('::1', ipv6Port);
+        assert.strictEqual(ipv6Health.statusCode, 200);
+        assert.ok(ipv6Health.body.includes('"status":"ok"'));
+
+        await verifyWebSocketOpenAndClose(
+          `ws://[::1]:${ipv6Port}/ws`,
+          testExtOrigin,
+          ipv6Paired.token
+        );
+        await verifyStandaloneMcpLoopback('::1', ipv6Port, ipv6AuthDir, sr1FakeRepoRoot);
+        console.log('   ✅ IPv6 (::1) loopback host, bracketed startup logs, HTTP health, authenticated WebSocket, and standalone MCP verified.');
+      }
+    } finally {
+      if (ipv6Server) {
+        await closeHttpServer(ipv6Server);
+      }
+      ipv6WsServer.closeServer();
+      ipv6AuthManager.dispose();
+    }
+    assert.strictEqual(
+      (ipv6WsServer as any).wss,
+      null,
+      'Closed IPv6 runtime server must clean up its WebSocketServer instance'
     );
     assert.strictEqual(
       (wsServer as any).wss,
       null,
-      'Global singleton wsServer must remain untouched by isolated runtime tests'
+      'Global singleton wsServer must remain clean after IPv6 runtime test'
     );
   } finally {
-    if (conflictServer) {
-      await closeHttpServer(conflictServer);
-    }
-    conflictWsServer.closeServer();
-    if (runtimeServer) {
-      await closeHttpServer(runtimeServer);
-    }
-    ipv4WsServer.closeServer();
+    fs.rmSync(sr1TempRoot, { recursive: true, force: true });
+    fs.rmSync(sr1FakeRepoRoot, { recursive: true, force: true });
   }
-  assert.strictEqual(
-    (ipv4WsServer as any).wss,
-    null,
-    'Closed IPv4 runtime server must clean up its WebSocketServer instance'
-  );
-  console.log('   ✅ IPv4 loopback host, HTTP health, WebSocket, standalone MCP, and failure cleanup verified.');
-
-  // 16e. IPv6 (::1) runtime coverage (explicitly reports skipped if IPv6 loopback is unavailable)
-  const ipv6UnavailableCodes = new Set([
-    'EADDRNOTAVAIL',
-    'EAFNOSUPPORT',
-    'EPROTONOSUPPORT',
-    'ENETUNREACH',
-    'EINVAL',
-  ]);
-  const ipv6WsServer = new UIBridgeWebSocketServer();
-  let ipv6Server: http.Server | null = null;
-
-  try {
-    const ipv6Attempt = await captureStartupLogs(async () => {
-      const server = startBridgeServer({
-        port: 0,
-        host: '::1',
-        wsServerInstance: ipv6WsServer,
-      });
-      ipv6Server = server;
-      return await new Promise<
-        { status: 'listening'; server: http.Server } | { status: 'skipped'; code: string; message: string }
-      >((resolve, reject) => {
-        if (server.listening) {
-          resolve({ status: 'listening', server });
-          return;
-        }
-        server.once('listening', () => resolve({ status: 'listening', server }));
-        server.once('error', (error: NodeJS.ErrnoException) => {
-          if (error.code && ipv6UnavailableCodes.has(error.code)) {
-            resolve({
-              status: 'skipped',
-              code: error.code,
-              message: error.message,
-            });
-          } else {
-            reject(error);
-          }
-        });
-      });
-    });
-
-    if (ipv6Attempt.result.status === 'skipped') {
-      console.log(
-        `   ⚠️ SKIPPED IPv6 (::1) runtime test: IPv6 loopback unavailable (${ipv6Attempt.result.code}: ${ipv6Attempt.result.message}).`
-      );
-    } else {
-      const ipv6Address = ipv6Attempt.result.server.address();
-      assert.ok(ipv6Address && typeof ipv6Address === 'object');
-      assert.strictEqual(
-        ipv6Address.address,
-        '::1',
-        'Bridge HTTP/WebSocket server must be bound to IPv6 loopback'
-      );
-      const ipv6Port = ipv6Address.port;
-      assert.ok(
-        ipv6Attempt.logs.some((line) => line.includes(`http://[::1]:${ipv6Port}`)),
-        'IPv6 startup log must bracket HTTP URL as http://[::1]:<port>'
-      );
-      assert.ok(
-        ipv6Attempt.logs.some((line) => line.includes(`ws://[::1]:${ipv6Port}/ws`)),
-        'IPv6 startup log must bracket WebSocket URL as ws://[::1]:<port>/ws'
-      );
-      assert.ok(
-        !ipv6Attempt.logs.some((line) => line.includes(`http://::1:${ipv6Port}`)),
-        'IPv6 startup log must not emit unbracketed http://::1 URL'
-      );
-
-      const ipv6Health = await fetchHealth('::1', ipv6Port);
-      assert.strictEqual(ipv6Health.statusCode, 200);
-      assert.ok(ipv6Health.body.includes('"status":"ok"'));
-
-      await verifyWebSocketOpenAndClose(`ws://[::1]:${ipv6Port}/ws`);
-      await verifyStandaloneMcpLoopback('::1', ipv6Port);
-      console.log('   ✅ IPv6 (::1) loopback host, bracketed startup logs, HTTP health, WebSocket, and standalone MCP verified.');
-    }
-  } finally {
-    if (ipv6Server) {
-      await closeHttpServer(ipv6Server);
-    }
-    ipv6WsServer.closeServer();
-  }
-  assert.strictEqual(
-    (ipv6WsServer as any).wss,
-    null,
-    'Closed IPv6 runtime server must clean up its WebSocketServer instance'
-  );
-  assert.strictEqual(
-    (wsServer as any).wss,
-    null,
-    'Global singleton wsServer must remain clean after IPv6 runtime test'
-  );
 
   // 15. Testing UI Bridge Staged Task & Antigravity MCP Integration
   console.log('\n15. Testing Staged Task & Antigravity MCP Integration...');

@@ -258,6 +258,10 @@ export interface SnapshotComparisonResult {
 }
 
 export type WebSocketMessageType =
+  | 'AUTH'
+  | 'AUTH_OK'
+  | 'AUTH_ERROR'
+  | 'ERROR'
   | 'CONNECTION_INIT'
   | 'CONNECTION_ACK'
   | 'HEARTBEAT'

@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -15,18 +17,45 @@ import {
   LoopbackHost,
   validateLoopbackHost,
 } from './config.js';
+import { MCP_AUTH_FILENAME, readMcpAuthFile } from './auth.js';
 import { SelectedElement, StagedTask, StructuredAIPrompt } from './types/index.js';
 import { verificationEngine } from './verification.js';
+
+export type McpBridgeEndpoint =
+  | '/api/latest-context'
+  | '/api/staged-task'
+  | '/api/verify/latest';
+
+export interface McpBridgeErrorState {
+  status: 'auth_unavailable' | 'auth_failed' | 'auth_forbidden' | 'bridge_offline' | 'bridge_error';
+  error: string;
+  actionRequired: string;
+  httpStatus?: number;
+}
+
+type StandaloneFetchResult<T> =
+  | { ok: true; data: T }
+  | ({ ok: false } & McpBridgeErrorState);
 
 export interface UIBridgeMCPServerOptions {
   host?: LoopbackHost;
   port?: number;
+  authDir?: string;
+  projectRoot?: string;
 }
 
 export class UIBridgeMCPServer {
   private server: Server;
   private isStandalone: boolean;
   private bridgeBaseUrl: string;
+  private authDir: string;
+  private projectRoot: string;
+  private cachedMcpAuth: {
+    token: string;
+    expiresAt: number;
+    mtimeMs: number;
+    size: number;
+  } | null = null;
 
   constructor(isStandalone?: boolean, options: UIBridgeMCPServerOptions = {}) {
     this.isStandalone =
@@ -36,6 +65,8 @@ export class UIBridgeMCPServer {
     const bridgeHost = validateLoopbackHost(options.host ?? config.httpHost);
     const bridgePort = options.port ?? config.httpPort;
     this.bridgeBaseUrl = buildLoopbackUrl('http', bridgeHost, bridgePort);
+    this.authDir = options.authDir ?? config.authDir;
+    this.projectRoot = options.projectRoot ?? config.projectRoot;
 
     this.server = new Server(
       {
@@ -59,12 +90,184 @@ export class UIBridgeMCPServer {
   }
 
   /**
+   * Loads the read-only MCP token from bridge-auth.json, reloading when the file changes
+   * (mtime or size) or when explicitly forced after a 401 rotation response.
+   * Never reads pairing codes or extension session tokens.
+   */
+  private loadMcpToken(forceReload: boolean = false): string | null {
+    const authFilePath = path.join(this.authDir, MCP_AUTH_FILENAME);
+
+    let fileMtimeMs = -1;
+    let fileSize = -1;
+    try {
+      const stat = fs.lstatSync(authFilePath);
+      if (stat.isSymbolicLink() || stat.isDirectory() || stat.nlink > 1) {
+        this.cachedMcpAuth = null;
+        return null;
+      }
+      fileMtimeMs = stat.mtimeMs;
+      fileSize = stat.size;
+    } catch {
+      this.cachedMcpAuth = null;
+      return null;
+    }
+
+    const fileChanged =
+      !this.cachedMcpAuth ||
+      this.cachedMcpAuth.mtimeMs !== fileMtimeMs ||
+      this.cachedMcpAuth.size !== fileSize;
+
+    if (forceReload || fileChanged) {
+      const loaded = readMcpAuthFile(this.authDir, { projectRoot: this.projectRoot });
+      if (!loaded) {
+        this.cachedMcpAuth = null;
+        return null;
+      }
+      this.cachedMcpAuth = {
+        token: loaded.payload.token,
+        expiresAt: loaded.payload.expiresAt,
+        mtimeMs: loaded.mtimeMs,
+        size: fileSize,
+      };
+    }
+
+    return this.cachedMcpAuth?.token ?? null;
+  }
+
+  /**
+   * Performs an authenticated read-only GET request against one of the 3 allowed MCP endpoints.
+   * Sends Bearer credentials in Authorization header only; retries at most once on 401 if a rotated token exists.
+   */
+  private async fetchProtectedBridgeJson<T>(
+    endpoint: McpBridgeEndpoint
+  ): Promise<StandaloneFetchResult<T>> {
+    const token = this.loadMcpToken(false);
+    if (!token) {
+      console.error(`[MCP] Missing or invalid read-only MCP credentials for ${endpoint}`);
+      return {
+        ok: false,
+        status: 'auth_unavailable',
+        error: 'UI Bridge MCP authentication credentials are missing, unreadable, or invalid.',
+        actionRequired:
+          'Start or restart the local UI Bridge server so it generates a valid read-only bridge-auth.json credential.',
+      };
+    }
+
+    const executeRequest = async (bearerToken: string): Promise<Response> =>
+      fetch(`${this.bridgeBaseUrl}${endpoint}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+        },
+      });
+
+    let res: Response;
+    try {
+      res = await executeRequest(token);
+    } catch {
+      return {
+        ok: false,
+        status: 'bridge_offline',
+        error: 'Could not connect to the local UI Bridge server.',
+        actionRequired: 'Start the local UI Bridge server (npm run dev:bridge) and try again.',
+      };
+    }
+
+    // Bounded single retry on 401 ONLY when bridge-auth.json contains a newly rotated token
+    if (res.status === 401) {
+      const reloadedToken = this.loadMcpToken(true);
+      if (reloadedToken && reloadedToken !== token) {
+        try {
+          res = await executeRequest(reloadedToken);
+        } catch {
+          return {
+            ok: false,
+            status: 'bridge_offline',
+            error: 'Could not connect to the local UI Bridge server during credential retry.',
+            actionRequired: 'Verify the local UI Bridge server is running and try again.',
+          };
+        }
+      }
+    }
+
+    if (res.ok) {
+      try {
+        const data = (await res.json()) as T;
+        return { ok: true, data };
+      } catch {
+        return {
+          ok: false,
+          status: 'bridge_error',
+          httpStatus: res.status,
+          error: 'UI Bridge server returned an invalid JSON response.',
+          actionRequired: 'Check the local UI Bridge server logs and try again.',
+        };
+      }
+    }
+
+    if (res.status === 401) {
+      this.cachedMcpAuth = null;
+      console.error(`[MCP] Bridge rejected MCP authentication for ${endpoint} (HTTP 401)`);
+      return {
+        ok: false,
+        status: 'auth_failed',
+        httpStatus: 401,
+        error: 'UI Bridge rejected MCP authentication (HTTP 401). Credentials may be invalid, expired, or revoked.',
+        actionRequired:
+          'Verify the local UI Bridge server is running and restart it to issue fresh read-only MCP credentials.',
+      };
+    }
+
+    if (res.status === 403) {
+      console.error(`[MCP] Bridge denied MCP access for ${endpoint} (HTTP 403)`);
+      return {
+        ok: false,
+        status: 'auth_forbidden',
+        httpStatus: 403,
+        error: 'UI Bridge denied MCP access (HTTP 403).',
+        actionRequired:
+          'Ensure the MCP server connects to the configured loopback host using its dedicated read-only credential.',
+      };
+    }
+
+    console.error(`[MCP] Bridge request failed for ${endpoint} (HTTP ${res.status})`);
+    return {
+      ok: false,
+      status: 'bridge_error',
+      httpStatus: res.status,
+      error: `UI Bridge server returned HTTP ${res.status}.`,
+      actionRequired: 'Check the local UI Bridge server status and try again.',
+    };
+  }
+
+  private formatBridgeErrorResponse(err: McpBridgeErrorState) {
+    return {
+      content: [
+        {
+          type: 'text' as const,
+          text: JSON.stringify(
+            {
+              status: err.status,
+              error: err.error,
+              actionRequired: err.actionRequired,
+              ...(err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}),
+            },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
+
+  /**
    * Retrieves the current UI Bridge session state.
    * Uses in-process state when embedded, or queries local HTTP API when running standalone.
    */
   private async getSessionState(): Promise<{
     element: SelectedElement | null;
     prompt: StructuredAIPrompt | null;
+    errorResult?: McpBridgeErrorState;
   }> {
     if (!this.isStandalone) {
       return {
@@ -73,43 +276,59 @@ export class UIBridgeMCPServer {
       };
     }
 
-    // Fall back to local REST endpoint (when running as standalone stdio process)
-    try {
-      const res = await fetch(`${this.bridgeBaseUrl}/api/latest-context`);
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        return {
-          element: data.element || null,
-          prompt: data.latestPrompt || null,
-        };
-      }
-    } catch {
-      // Server may be offline
+    const result = await this.fetchProtectedBridgeJson<{
+      element?: SelectedElement | null;
+      latestPrompt?: StructuredAIPrompt | null;
+    }>('/api/latest-context');
+
+    if (!result.ok) {
+      return {
+        element: null,
+        prompt: null,
+        errorResult: {
+          status: result.status,
+          error: result.error,
+          actionRequired: result.actionRequired,
+          httpStatus: result.httpStatus,
+        },
+      };
     }
 
-    return { element: null, prompt: null };
+    return {
+      element: result.data.element || null,
+      prompt: result.data.latestPrompt || null,
+    };
   }
 
   /**
    * Retrieves the currently staged UI Bridge task.
    * Uses in-process state when embedded, or queries local HTTP API when running standalone.
    */
-  private async getStagedTask(): Promise<StagedTask | null> {
+  private async getStagedTask(): Promise<{
+    task: StagedTask | null;
+    errorResult?: McpBridgeErrorState;
+  }> {
     if (!this.isStandalone) {
-      return wsServer.getLatestStagedTask();
+      return { task: wsServer.getLatestStagedTask() };
     }
 
-    try {
-      const res = await fetch(`${this.bridgeBaseUrl}/api/staged-task`);
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        return data.task || null;
-      }
-    } catch {
-      // Server may be offline
+    const result = await this.fetchProtectedBridgeJson<{
+      task?: StagedTask | null;
+    }>('/api/staged-task');
+
+    if (!result.ok) {
+      return {
+        task: null,
+        errorResult: {
+          status: result.status,
+          error: result.error,
+          actionRequired: result.actionRequired,
+          httpStatus: result.httpStatus,
+        },
+      };
     }
 
-    return null;
+    return { task: result.data.task || null };
   }
 
   private setupToolHandlers(): void {
@@ -178,7 +397,6 @@ export class UIBridgeMCPServer {
     // Handle tool invocations
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name } = request.params;
-      const { element, prompt } = await this.getSessionState();
 
       // Common helper for no selection
       const noSelectionResponse = () => ({
@@ -198,6 +416,26 @@ export class UIBridgeMCPServer {
           },
         ],
       });
+
+      const needsSessionState =
+        name === 'get_selected_element' ||
+        name === 'get_source_location' ||
+        name === 'get_computed_styles' ||
+        name === 'get_component_context' ||
+        name === 'get_page_context' ||
+        name === 'get_ui_issues' ||
+        name === 'get_viewport_state';
+
+      let element: SelectedElement | null = null;
+      let prompt: StructuredAIPrompt | null = null;
+      if (needsSessionState) {
+        const sessionState = await this.getSessionState();
+        if (sessionState.errorResult) {
+          return this.formatBridgeErrorResponse(sessionState.errorResult);
+        }
+        element = sessionState.element;
+        prompt = sessionState.prompt;
+      }
 
       switch (name) {
         // 1. get_selected_element
@@ -451,15 +689,15 @@ export class UIBridgeMCPServer {
 
         // 8. get_verification_report
         case 'get_verification_report': {
-          let report = verificationEngine.getLatestReport();
-          if (!report && this.isStandalone) {
-            try {
-              const res = await fetch(`${this.bridgeBaseUrl}/api/verify/latest`);
-              if (res.ok) {
-                const data = (await res.json()) as any;
-                report = data.report || null;
-              }
-            } catch {}
+          let report = !this.isStandalone ? verificationEngine.getLatestReport() : null;
+          if (this.isStandalone) {
+            const verifyResult = await this.fetchProtectedBridgeJson<{
+              report?: any;
+            }>('/api/verify/latest');
+            if (!verifyResult.ok) {
+              return this.formatBridgeErrorResponse(verifyResult);
+            }
+            report = verifyResult.data.report || null;
           }
 
           if (!report) {
@@ -494,7 +732,11 @@ export class UIBridgeMCPServer {
 
         // 9. get_staged_task
         case 'get_staged_task': {
-          const stagedTask = await this.getStagedTask();
+          const stagedResult = await this.getStagedTask();
+          if (stagedResult.errorResult) {
+            return this.formatBridgeErrorResponse(stagedResult.errorResult);
+          }
+          const stagedTask = stagedResult.task;
           if (!stagedTask) {
             return {
               content: [
@@ -559,7 +801,22 @@ export class UIBridgeMCPServer {
         throw new Error(`Unknown prompt name: ${name}`);
       }
 
-      const stagedTask = await this.getStagedTask();
+      const stagedResult = await this.getStagedTask();
+      if (stagedResult.errorResult) {
+        return {
+          description: `UI Bridge MCP error (${stagedResult.errorResult.status})`,
+          messages: [
+            {
+              role: 'user',
+              content: {
+                type: 'text',
+                text: `${stagedResult.errorResult.error} ${stagedResult.errorResult.actionRequired}`,
+              },
+            },
+          ],
+        };
+      }
+      const stagedTask = stagedResult.task;
       if (!stagedTask) {
         return {
           description: 'No staged UI Bridge task available',

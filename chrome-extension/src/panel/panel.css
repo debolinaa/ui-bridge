@@ -93,6 +93,50 @@ body {
   background-color: var(--status-disconnected);
 }
 
+.dot-warning {
+  background-color: #f59e0b;
+}
+
+.dev-auth-card {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dev-auth-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.dev-auth-ext-id {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+.dev-auth-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.dev-auth-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+
 /* Actions Bar */
 .dev-section-label {
   font-size: 10px;
